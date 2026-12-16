@@ -1,8 +1,9 @@
-# Compiled binaries
+# Compiled binaries & release artifacts
 /free-tunnel
 /free-tunnel-admin
 /free-tunnel-controller
 /free-tunnel-server
+/dist/
 
 # Local runtime state & bbolt databases
 *.db

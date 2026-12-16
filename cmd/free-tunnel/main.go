@@ -20,6 +20,8 @@ import (
 	"github.com/tuna2134/FreeTunnel/internal/tunnelfile"
 )
 
+var version = "dev"
+
 func main() {
 	root := newRootCmd()
 	if err := root.Execute(); err != nil {
@@ -33,6 +35,7 @@ func newRootCmd() *cobra.Command {
 
 	rootCmd := &cobra.Command{
 		Use:           "free-tunnel",
+		Version:       version,
 		Short:         "FreeTunnel User CLI — manage your own HTTP(S) tunnels and domains via TunnelFile",
 		SilenceUsage:  true,
 		SilenceErrors: true,

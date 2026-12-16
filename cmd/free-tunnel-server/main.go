@@ -18,6 +18,8 @@ import (
 	"github.com/tuna2134/FreeTunnel/internal/tunnelserver"
 )
 
+var version = "dev"
+
 func main() {
 	if err := newRootCmd().Execute(); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
@@ -44,6 +46,7 @@ func newRootCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:           "free-tunnel-server",
+		Version:       version,
 		Short:         "FreeTunnel Tunnel Server (Data Plane) — connects to Controller via gRPC, terminates yamux tunnels, and proxies HTTP/HTTPS",
 		SilenceUsage:  true,
 		SilenceErrors: true,

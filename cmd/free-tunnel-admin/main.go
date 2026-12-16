@@ -18,6 +18,8 @@ import (
 	"github.com/tuna2134/FreeTunnel/internal/store"
 )
 
+var version = "dev"
+
 func main() {
 	root := newRootCmd()
 	if err := root.Execute(); err != nil {
@@ -31,6 +33,7 @@ func newRootCmd() *cobra.Command {
 
 	rootCmd := &cobra.Command{
 		Use:           "free-tunnel-admin",
+		Version:       version,
 		Short:         "FreeTunnel Admin CLI — manage users, domains, active tunnels, and Tunnel Server nodes via the Controller",
 		SilenceUsage:  true,
 		SilenceErrors: true,

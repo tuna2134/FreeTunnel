@@ -1,0 +1,122 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Determine version
+        id: version
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "Release tag: ${TAG}"
+
+      - name: Run vet and tests
+        run: |
+          go vet ./...
+          go test -race ./...
+
+      - name: Cross-compile and package release binaries
+        env:
+          VERSION: ${{ steps.version.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+
+          TARGETS=(
+            "linux amd64"
+            "linux arm64"
+            "darwin amd64"
+            "darwin arm64"
+            "windows amd64"
+          )
+
+          BINS=(
+            "free-tunnel"
+            "free-tunnel-admin"
+            "free-tunnel-controller"
+            "free-tunnel-server"
+          )
+
+          for target in "${TARGETS[@]}"; do
+            read -r GOOS GOARCH <<< "${target}"
+            EXT=""
+            if [ "${GOOS}" = "windows" ]; then
+              EXT=".exe"
+            fi
+
+            STAGE="dist/stage_${GOOS}_${GOARCH}"
+            SUITE_DIR="${STAGE}/freetunnel-suite_${VERSION}_${GOOS}_${GOARCH}"
+            CLI_DIR="${STAGE}/free-tunnel_${VERSION}_${GOOS}_${GOARCH}"
+            mkdir -p "${SUITE_DIR}" "${CLI_DIR}"
+
+            for bin in "${BINS[@]}"; do
+              echo "Building ${bin} for ${GOOS}/${GOARCH} (${VERSION})..."
+              CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" \
+                go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" \
+                -o "${SUITE_DIR}/${bin}${EXT}" "./cmd/${bin}"
+            done
+
+            cp "${SUITE_DIR}/free-tunnel${EXT}" "${CLI_DIR}/free-tunnel${EXT}"
+            cp README.md TunnelFile.example "${SUITE_DIR}/"
+            cp README.md TunnelFile.example "${CLI_DIR}/"
+
+            if [ "${GOOS}" = "windows" ]; then
+              (cd "${STAGE}" && zip -q -r "../freetunnel-suite_${VERSION}_${GOOS}_${GOARCH}.zip" "freetunnel-suite_${VERSION}_${GOOS}_${GOARCH}")
+              (cd "${STAGE}" && zip -q -r "../free-tunnel_${VERSION}_${GOOS}_${GOARCH}.zip" "free-tunnel_${VERSION}_${GOOS}_${GOARCH}")
+            else
+              tar -C "${STAGE}" -czf "dist/freetunnel-suite_${VERSION}_${GOOS}_${GOARCH}.tar.gz" "freetunnel-suite_${VERSION}_${GOOS}_${GOARCH}"
+              tar -C "${STAGE}" -czf "dist/free-tunnel_${VERSION}_${GOOS}_${GOARCH}.tar.gz" "free-tunnel_${VERSION}_${GOOS}_${GOARCH}"
+            fi
+
+            rm -rf "${STAGE}"
+          done
+
+          (cd dist && sha256sum *.tar.gz *.zip > checksums.txt)
+          ls -lh dist/
+
+      - name: Publish GitHub Release via gh release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber
+          else
+            gh release create "${TAG}" dist/* \
+              --title "FreeTunnel ${TAG}" \
+              --generate-notes
+          fi

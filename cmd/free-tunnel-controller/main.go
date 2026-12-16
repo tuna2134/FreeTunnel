@@ -21,6 +21,8 @@ import (
 	"github.com/tuna2134/FreeTunnel/internal/store"
 )
 
+var version = "dev"
+
 func main() {
 	if err := newRootCmd().Execute(); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
@@ -44,6 +46,7 @@ func newRootCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:           "free-tunnel-controller",
+		Version:       version,
 		Short:         "FreeTunnel Controller (Control Plane) — bbolt persistence, GitHub auth, RBAC, CNAME verifier, HTTP API, and gRPC server",
 		SilenceUsage:  true,
 		SilenceErrors: true,
