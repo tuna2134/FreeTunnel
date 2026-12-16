@@ -1,0 +1,36 @@
+services:
+  free-tunnel:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: freetunnel:latest
+    container_name: free-tunnel-server
+    restart: unless-stopped
+    environment:
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+    command:
+      - server
+      - --db=/data/free-tunnel.db
+      - --control-addr=:4040
+      - --control-url=${FREETUNNEL_CONTROL_URL:-}
+      - --http-addr=:8080
+      - --https-addr=:8443
+      - --verify-domain=${FREETUNNEL_VERIFY_DOMAIN:-freetunnel.local}
+      - --autocert-dir=/data/certs
+      - --self-signed
+    ports:
+      - "${CONTROL_PORT:-4040}:4040"
+      - "${HTTP_PORT:-8080}:8080"
+      - "${HTTPS_PORT:-8443}:8443"
+    volumes:
+      - freetunnel-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4040/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  freetunnel-data:

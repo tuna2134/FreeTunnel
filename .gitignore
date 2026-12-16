@@ -1,0 +1,13 @@
+# Compiled binary
+/free-tunnel
+
+# Local runtime state & bbolt databases
+*.db
+*.db.lock
+/freetunnel-certs/
+
+# Local secrets & user tunnel definitions
+.env
+TunnelFile
+TunnelFile.yaml
+TunnelFile.yml

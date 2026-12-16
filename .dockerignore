@@ -1,0 +1,6 @@
+.git
+.env
+free-tunnel
+*.db
+*.db.lock
+freetunnel-certs
