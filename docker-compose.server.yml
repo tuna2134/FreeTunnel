@@ -1,6 +1,7 @@
 # Standalone Tunnel Server VM deployment (run 1 or more VMs pointing at the same Controller VM)
-# Exposes HTTP :8000 (tunnel connect + health + proxy), gRPC :50051 (EdgeService for peer forwarding),
-# and public HTTP :80 / HTTPS :443.
+# - Public :80 / :443: External HTTP/HTTPS proxy AND firewall-friendly `free-tunnel up` Upgrade connections
+# - HTTP :8000: Health check + optional fallback tunnel connect / HTTP proxy
+# - Internal gRPC :50051: EdgeService for cross-node forwarding
 services:
   tunnel-server:
     build:
@@ -15,7 +16,8 @@ services:
       FREETUNNEL_CONTROLLER_GRPC: ${FREETUNNEL_CONTROLLER_GRPC:?FREETUNNEL_CONTROLLER_GRPC is required (e.g. 10.0.0.10:50051)}
       FREETUNNEL_GRPC_ADVERTISE_ADDR: ${FREETUNNEL_GRPC_ADVERTISE_ADDR:?FREETUNNEL_GRPC_ADVERTISE_ADDR is required (this VM's reachable gRPC host:50051)}
       FREETUNNEL_INTERNAL_TOKEN: ${FREETUNNEL_INTERNAL_TOKEN:?FREETUNNEL_INTERNAL_TOKEN is required}
-      FREETUNNEL_TUNNEL_PUBLIC_URL: ${FREETUNNEL_TUNNEL_PUBLIC_URL:?FREETUNNEL_TUNNEL_PUBLIC_URL is required (e.g. http://edge-1.example.com:8000)}
+      # Use https://<your-cname-domain> (port 443) so clients behind strict firewalls can run `free-tunnel up`
+      FREETUNNEL_TUNNEL_PUBLIC_URL: ${FREETUNNEL_TUNNEL_PUBLIC_URL:?FREETUNNEL_TUNNEL_PUBLIC_URL is required (e.g. https://edge-1.tunnel.example.com)}
       FREETUNNEL_CNAME_DOMAIN: ${FREETUNNEL_CNAME_DOMAIN:?FREETUNNEL_CNAME_DOMAIN is required (e.g. edge-1.tunnel.example.com)}
     command:
       - --http-addr=:8000
@@ -23,6 +25,7 @@ services:
       - --public-http-addr=:80
       - --public-https-addr=:443
       - --autocert-dir=/data/certs
+      # Replace --self-signed with --autocert and --autocert-email=you@example.com for Let's Encrypt in production
       - --self-signed
     ports:
       - "8000:8000"

@@ -1,5 +1,7 @@
 # Standalone Controller VM deployment
-# Exposes ONLY HTTP :8000 (Control API & GitHub OAuth) and gRPC :50051 (ControlService)
+# - Public :80 / :443: General User API ONLY (GitHub OAuth, tokens, domains, tunnels; /api/v1/admin/* is disabled)
+# - Internal/Admin :8000: Full API including /api/v1/admin/* (restrict via firewall/VPN in production)
+# - Internal gRPC :50051: ControlService for Tunnel Server VMs
 services:
   controller:
     build:
@@ -19,13 +21,21 @@ services:
       FREETUNNEL_ADMIN_SESSION_TTL: ${FREETUNNEL_ADMIN_SESSION_TTL:-24h}
       FREETUNNEL_INTERNAL_TOKEN: ${FREETUNNEL_INTERNAL_TOKEN:?FREETUNNEL_INTERNAL_TOKEN is required}
       FREETUNNEL_CONTROL_URL: ${FREETUNNEL_CONTROL_URL:-}
+      FREETUNNEL_AUTOCERT_HOSTS: ${FREETUNNEL_AUTOCERT_HOSTS:-}
       FREETUNNEL_TUNNEL_SERVER_URL: ${FREETUNNEL_TUNNEL_SERVER_URL:-}
-      FREETUNNEL_VERIFY_DOMAIN: ${FREETUNNEL_VERIFY_DOMAIN:-freetunnel.local}
     command:
       - --db=/data/free-tunnel.db
       - --http-addr=:8000
       - --grpc-addr=:50051
+      - --public-http-addr=:80
+      - --public-https-addr=:443
+      - --autocert-dir=/data/certs
+      # Replace --self-signed with --autocert and --autocert-email=you@example.com for Let's Encrypt in production
+      - --self-signed
     ports:
+      - "80:80"
+      - "443:443"
+      # In production, bind 8000 & 50051 to a private IP / VPN interface (e.g. 10.0.0.10:8000:8000)
       - "${CONTROL_HTTP_PORT:-8000}:8000"
       - "${CONTROL_GRPC_PORT:-50051}:50051"
     volumes:

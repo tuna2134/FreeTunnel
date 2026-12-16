@@ -143,11 +143,11 @@ func startTestEdgeNode(t *testing.T, nodeID, cnameDomain, controllerGRPCAddr, in
 	edgeGRPCSrv := tsrv.NewGRPCServer()
 	go func() { _ = edgeGRPCSrv.Serve(edgeGRPCListener) }()
 
-	tlsCfg, _, err := tunnelserver.BuildTLSConfig(tunnelserver.TLSOptions{SelfSigned: true}, tsrv.CheckDomainVerified)
+	tlsCfg, _, err := tunnelserver.BuildTLSConfig(tunnelserver.TLSOptions{SelfSigned: true}, tsrv.CheckTLSAllowedDomain)
 	if err != nil {
 		t.Fatalf("BuildTLSConfig %s: %v", nodeID, err)
 	}
-	httpsTS := httptest.NewUnstartedServer(tsrv.ProxyHandler())
+	httpsTS := httptest.NewUnstartedServer(tsrv.PublicHTTPHandler())
 	httpsTS.TLS = tlsCfg
 	httpsTS.StartTLS()
 	t.Cleanup(httpsTS.Close)
@@ -226,8 +226,12 @@ func TestEndToEndMultiServerClusterCrossNodeGRPCAndTokenRevocationSync(t *testin
 		_ = ctrlGRPCLis.Close()
 	})
 
+	// Full API (:8000: User + Admin) and Public HTTPS User-only API (:443: Admin disabled).
 	ctrlHTTPTS := httptest.NewServer(ctrl.HTTPHandler())
 	t.Cleanup(ctrlHTTPTS.Close)
+
+	ctrlPublicHTTPSTS := httptest.NewTLSServer(ctrl.PublicUserHTTPHandler())
+	t.Cleanup(ctrlPublicHTTPSTS.Close)
 
 	// 2. Start TWO separate Tunnel Server nodes (edge-1 & edge-2), each advertising its FREETUNNEL_CNAME_DOMAIN.
 	edge1 := startTestEdgeNode(t, "edge-1", "edge-1.tunnel.test", ctrlGRPCLis.Addr().String(), internalToken)
@@ -240,7 +244,15 @@ func TestEndToEndMultiServerClusterCrossNodeGRPCAndTokenRevocationSync(t *testin
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 
-	// 3. Verify independent Admin auth sees BOTH nodes with their gRPC advertise addresses & CNAME domains.
+	// Verify Tunnel Server CheckTLSAllowedDomain permits its own CNAME domain and denies unverified domains.
+	if ok, err := edge1.srv.CheckTLSAllowedDomain(ctx, "edge-1.tunnel.test"); err != nil || !ok {
+		t.Fatalf("expected CheckTLSAllowedDomain=true for edge-1 CNAME domain, got ok=%v err=%v", ok, err)
+	}
+	if ok, err := edge1.srv.CheckTLSAllowedDomain(ctx, "unverified.invalid"); err != nil || ok {
+		t.Fatalf("expected CheckTLSAllowedDomain=false for unverified domain, got ok=%v err=%v", ok, err)
+	}
+
+	// 3. Verify independent Admin auth works on :8000 AND is strictly blocked (404) on public :443!
 	adminClient := client.NewAdmin(ctrlHTTPTS.URL, masterAdminKey, "")
 	nodes, err := adminClient.AdminListNodes(ctx)
 	if err != nil || len(nodes) != 2 {
@@ -251,24 +263,48 @@ func TestEndToEndMultiServerClusterCrossNodeGRPCAndTokenRevocationSync(t *testin
 		t.Fatalf("unexpected node metadata: %+v", nodes)
 	}
 
-	// Admin password login also works independently of GitHub.
+	insecureTLS := &tls.Config{InsecureSkipVerify: true}
+	publicAdminClient := client.NewAdmin(ctrlPublicHTTPSTS.URL, masterAdminKey, "")
+	publicAdminClient.HTTPClient = &http.Client{
+		Timeout:   15 * time.Second,
+		Transport: &http.Transport{TLSClientConfig: insecureTLS},
+	}
+	if _, err := publicAdminClient.AdminListNodes(ctx); err == nil || !strings.Contains(err.Error(), "404") {
+		t.Fatalf("expected 404 for /api/v1/admin/nodes on public 443 handler, got: %v", err)
+	}
+	if _, err := publicAdminClient.AdminWhoAmI(ctx); err == nil || !strings.Contains(err.Error(), "404") {
+		t.Fatalf("expected 404 for /api/v1/admin/auth/me on public 443 handler, got: %v", err)
+	}
+
+	// Admin password login also works independently of GitHub on :8000.
 	adminPassClient := client.New(ctrlHTTPTS.URL, "")
 	adminLogin, err := adminPassClient.AdminLogin(ctx, "root", "RootPassword123!", time.Hour)
 	if err != nil || !strings.HasPrefix(adminLogin.Token, "fta_") {
 		t.Fatalf("AdminLogin failed: %+v err=%v", adminLogin, err)
 	}
 
-	// 4. Authenticate regular GitHub user Bob and issue an additional token ("ci-edge") + short-lived token.
-	bobClient := client.New(ctrlHTTPTS.URL, "")
+	// 4. Authenticate regular GitHub user Bob ENTIRELY over Controller's public HTTPS (443-style) handler!
+	newPublicUserClient := func(token string) *client.Client {
+		c := client.New(ctrlPublicHTTPSTS.URL, token)
+		c.TLSConfig = insecureTLS.Clone()
+		c.HTTPClient = &http.Client{
+			Timeout:   15 * time.Second,
+			Transport: &http.Transport{TLSClientConfig: insecureTLS.Clone()},
+		}
+		return c
+	}
+
+	bobClient := newPublicUserClient("")
 	bobAuth, err := bobClient.LoginWithGitHubToken(ctx, "ghp_bob_pat", "bob-primary", 24*time.Hour, false)
 	if err != nil {
-		t.Fatalf("Bob login failed: %v", err)
+		t.Fatalf("Bob login over public HTTPS failed: %v", err)
 	}
 	bobClient.Token = bobAuth.Token
 
-	// GitHub user cannot call admin endpoints.
-	if _, err := bobClient.AdminListNodes(ctx); err == nil || !strings.Contains(err.Error(), "403") {
-		t.Fatalf("expected 403 for GitHub user calling AdminListNodes, got: %v", err)
+	// GitHub user cannot call admin endpoints even on :8000.
+	bobInternalCheck := client.New(ctrlHTTPTS.URL, bobAuth.Token)
+	if _, err := bobInternalCheck.AdminListNodes(ctx); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected 403 for GitHub user calling AdminListNodes on :8000, got: %v", err)
 	}
 
 	ciToken, ciMeta, err := bobClient.CreateToken(ctx, "ci-edge", 24*time.Hour, false)
@@ -308,9 +344,9 @@ func TestEndToEndMultiServerClusterCrossNodeGRPCAndTokenRevocationSync(t *testin
 		t.Fatalf("VerifyDomains after TXT failed: %+v err=%v", vOK, err)
 	}
 
-	// 6. Connect Bob's tunnel SPECIFICALLY to edge-1 using the additional ci-edge token!
-	bobEdge1Client := client.New(ctrlHTTPTS.URL, ciToken)
-	bobEdge1Client.TunnelServerURL = edge1.httpTS.URL
+	// 6. Connect Bob's tunnel SPECIFICALLY to edge-1 OVER HTTPS (443-style PublicHTTPHandler) using the ci-edge token!
+	bobEdge1Client := newPublicUserClient(ciToken)
+	bobEdge1Client.TunnelServerURL = edge1.httpsTS.URL
 
 	t1Ctx, t1Cancel := context.WithCancel(ctx)
 	defer t1Cancel()
@@ -323,9 +359,9 @@ func TestEndToEndMultiServerClusterCrossNodeGRPCAndTokenRevocationSync(t *testin
 	select {
 	case <-t1Connected:
 	case err := <-t1ErrCh:
-		t.Fatalf("Bob ConnectAndServe to edge-1 failed: %v", err)
+		t.Fatalf("Bob ConnectAndServe over HTTPS to edge-1 failed: %v", err)
 	case <-time.After(5 * time.Second):
-		t.Fatalf("timed out waiting for Bob tunnel on edge-1")
+		t.Fatalf("timed out waiting for Bob tunnel over HTTPS on edge-1")
 	}
 
 	// Wait until Controller knows the tunnel is on edge-1 (and broadcasts RouteUpsert to edge-2).

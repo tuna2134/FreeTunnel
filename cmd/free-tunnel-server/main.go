@@ -124,7 +124,7 @@ func newRootCmd() *cobra.Command {
 					CertFile:     tlsCert,
 					KeyFile:      tlsKey,
 					SelfSigned:   selfSigned,
-				}, tsrv.CheckDomainVerified)
+				}, tsrv.CheckTLSAllowedDomain)
 				if err != nil {
 					return err
 				}
@@ -144,7 +144,7 @@ func newRootCmd() *cobra.Command {
 
 			var publicHTTP *http.Server
 			if publicHTTPAddr != "" && publicHTTPAddr != httpAddr {
-				var pubHandler http.Handler = tsrv.ProxyHandler()
+				var pubHandler http.Handler = tsrv.PublicHTTPHandler()
 				if acmeHTTPHandler != nil {
 					baseProxy := pubHandler
 					pubHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -161,7 +161,6 @@ func newRootCmd() *cobra.Command {
 					ReadHeaderTimeout: 15 * time.Second,
 				}
 			} else if acmeHTTPHandler != nil {
-				// If no separate port 80 listener is configured, still serve ACME HTTP-01 on mainHTTP.
 				baseMain := mainHTTP.Handler
 				mainHTTP.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if strings.HasPrefix(r.URL.Path, "/.well-known/acme-challenge/") {
@@ -176,7 +175,7 @@ func newRootCmd() *cobra.Command {
 			if publicHTTPSAddr != "" {
 				publicHTTPS = &http.Server{
 					Addr:              publicHTTPSAddr,
-					Handler:           tsrv.ProxyHandler(),
+					Handler:           tsrv.PublicHTTPHandler(),
 					TLSConfig:         tlsCfg,
 					ReadHeaderTimeout: 15 * time.Second,
 				}

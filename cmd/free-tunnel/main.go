@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -32,7 +33,10 @@ func main() {
 }
 
 func newRootCmd() *cobra.Command {
-	var serverURL string
+	var (
+		serverURL   string
+		insecureTLS bool
+	)
 
 	rootCmd := &cobra.Command{
 		Use:           "free-tunnel",
@@ -43,21 +47,22 @@ func newRootCmd() *cobra.Command {
 	}
 
 	rootCmd.PersistentFlags().StringVar(&serverURL, "server", "", "FreeTunnel Controller URL (defaults to saved config or http://127.0.0.1:8000)")
+	rootCmd.PersistentFlags().BoolVar(&insecureTLS, "insecure", false, "Skip TLS certificate verification when connecting over HTTPS (for self-signed certs)")
 
 	rootCmd.AddCommand(
-		newUpCmd(&serverURL),
-		newTunnelsCmd(&serverURL),
-		newDomainsCmd(&serverURL),
-		newTokensCmd(&serverURL),
-		newLoginCmd(&serverURL),
-		newLogoutCmd(&serverURL),
-		newWhoAmICmd(&serverURL),
+		newUpCmd(&serverURL, &insecureTLS),
+		newTunnelsCmd(&serverURL, &insecureTLS),
+		newDomainsCmd(&serverURL, &insecureTLS),
+		newTokensCmd(&serverURL, &insecureTLS),
+		newLoginCmd(&serverURL, &insecureTLS),
+		newLogoutCmd(&serverURL, &insecureTLS),
+		newWhoAmICmd(&serverURL, &insecureTLS),
 	)
 
 	return rootCmd
 }
 
-func resolveClient(serverOverride string) (*client.Client, *client.Config, error) {
+func resolveClient(serverOverride string, insecureTLS bool) (*client.Client, *client.Config, error) {
 	cfg, err := client.LoadConfig()
 	if err != nil {
 		return nil, nil, err
@@ -66,6 +71,15 @@ func resolveClient(serverOverride string) (*client.Client, *client.Config, error
 		cfg.ServerURL = strings.TrimSpace(serverOverride)
 	}
 	cl := client.New(cfg.ServerURL, cfg.Token)
+	if insecureTLS {
+		cl.TLSConfig = &tls.Config{InsecureSkipVerify: true}
+		cl.HTTPClient = &http.Client{
+			Timeout: 30 * time.Second,
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+			},
+		}
+	}
 	return cl, cfg, nil
 }
 
@@ -93,19 +107,18 @@ func parseHumanDuration(raw string) (time.Duration, bool, error) {
 	return d, false, nil
 }
 
-func newUpCmd(serverURL *string) *cobra.Command {
+func newUpCmd(serverURL *string, insecureTLS *bool) *cobra.Command {
 	var (
 		filePath        string
 		tunnelServerURL string
 		noWait          bool
 		verifyInterval  time.Duration
 		reconnect       bool
-		insecureTLS     bool
 	)
 
 	cmd := &cobra.Command{
 		Use:   "up",
-		Short: "Start your tunnels defined in TunnelFile (verifies domain ownership via CNAME if needed)",
+		Short: "Start your tunnels defined in TunnelFile (verifies domain ownership via TXT if needed)",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			path, err := tunnelfile.ResolvePath(filePath)
 			if err != nil {
@@ -116,7 +129,7 @@ func newUpCmd(serverURL *string) *cobra.Command {
 				return err
 			}
 
-			cl, cfg, err := resolveClient(*serverURL)
+			cl, cfg, err := resolveClient(*serverURL, *insecureTLS)
 			if err != nil {
 				return err
 			}
@@ -125,9 +138,6 @@ func newUpCmd(serverURL *string) *cobra.Command {
 			}
 			if strings.TrimSpace(tunnelServerURL) != "" {
 				cl.TunnelServerURL = strings.TrimSpace(tunnelServerURL)
-			}
-			if insecureTLS {
-				cl.TLSConfig = &tls.Config{InsecureSkipVerify: true}
 			}
 			cl.Logf = func(format string, args ...any) {
 				fmt.Printf("[%s] %s\n", time.Now().Format("15:04:05"), fmt.Sprintf(format, args...))
@@ -185,7 +195,6 @@ func newUpCmd(serverURL *string) *cobra.Command {
 	cmd.Flags().BoolVar(&noWait, "no-wait", false, "Exit immediately if any domain fails TXT verification instead of polling")
 	cmd.Flags().DurationVar(&verifyInterval, "verify-interval", 5*time.Second, "Interval between DNS TXT verification retries")
 	cmd.Flags().BoolVar(&reconnect, "reconnect", true, "Automatically reconnect if the tunnel drops")
-	cmd.Flags().BoolVar(&insecureTLS, "insecure", false, "Skip TLS certificate verification when connecting to the Tunnel Server")
 
 	return cmd
 }
@@ -256,7 +265,7 @@ func printTXTInstructions(items []api.DomainVerificationStatus) {
 	fmt.Println()
 }
 
-func newTokensCmd(serverURL *string) *cobra.Command {
+func newTokensCmd(serverURL *string, insecureTLS *bool) *cobra.Command {
 	tokensCmd := &cobra.Command{
 		Use:   "tokens",
 		Short: "Create, list, and revoke your own FreeTunnel API tokens",
@@ -270,7 +279,7 @@ func newTokensCmd(serverURL *string) *cobra.Command {
 		Use:   "create",
 		Short: "Issue an additional API token for your account with optional expiration",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cl, _, err := resolveClient(*serverURL)
+			cl, _, err := resolveClient(*serverURL, *insecureTLS)
 			if err != nil {
 				return err
 			}
@@ -302,7 +311,7 @@ func newTokensCmd(serverURL *string) *cobra.Command {
 			Use:   "list",
 			Short: "List all API tokens issued for your account",
 			RunE: func(cmd *cobra.Command, args []string) error {
-				cl, _, err := resolveClient(*serverURL)
+				cl, _, err := resolveClient(*serverURL, *insecureTLS)
 				if err != nil {
 					return err
 				}
@@ -348,7 +357,7 @@ func newTokensCmd(serverURL *string) *cobra.Command {
 			Short: "Revoke one of your API tokens by ID",
 			Args:  cobra.ExactArgs(1),
 			RunE: func(cmd *cobra.Command, args []string) error {
-				cl, _, err := resolveClient(*serverURL)
+				cl, _, err := resolveClient(*serverURL, *insecureTLS)
 				if err != nil {
 					return err
 				}
@@ -366,7 +375,7 @@ func newTokensCmd(serverURL *string) *cobra.Command {
 	return tokensCmd
 }
 
-func newTunnelsCmd(serverURL *string) *cobra.Command {
+func newTunnelsCmd(serverURL *string, insecureTLS *bool) *cobra.Command {
 	tunnelsCmd := &cobra.Command{
 		Use:   "tunnels",
 		Short: "Inspect and stop your own active tunnels",
@@ -377,7 +386,7 @@ func newTunnelsCmd(serverURL *string) *cobra.Command {
 			Use:   "list",
 			Short: "List your currently active tunnels",
 			RunE: func(cmd *cobra.Command, args []string) error {
-				cl, _, err := resolveClient(*serverURL)
+				cl, _, err := resolveClient(*serverURL, *insecureTLS)
 				if err != nil {
 					return err
 				}
@@ -406,7 +415,7 @@ func newTunnelsCmd(serverURL *string) *cobra.Command {
 			Short: "Disconnect one of your active tunnels",
 			Args:  cobra.ExactArgs(1),
 			RunE: func(cmd *cobra.Command, args []string) error {
-				cl, _, err := resolveClient(*serverURL)
+				cl, _, err := resolveClient(*serverURL, *insecureTLS)
 				if err != nil {
 					return err
 				}
@@ -424,7 +433,7 @@ func newTunnelsCmd(serverURL *string) *cobra.Command {
 	return tunnelsCmd
 }
 
-func newLoginCmd(serverURL *string) *cobra.Command {
+func newLoginCmd(serverURL *string, insecureTLS *bool) *cobra.Command {
 	var (
 		githubToken string
 		apiToken    string
@@ -436,7 +445,7 @@ func newLoginCmd(serverURL *string) *cobra.Command {
 		Use:   "login",
 		Short: "Authenticate and link your GitHub account with FreeTunnel (or configure an issued API token)",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cl, cfg, err := resolveClient(*serverURL)
+			cl, cfg, err := resolveClient(*serverURL, *insecureTLS)
 			if err != nil {
 				return err
 			}
@@ -517,12 +526,12 @@ func newLoginCmd(serverURL *string) *cobra.Command {
 	return cmd
 }
 
-func newLogoutCmd(serverURL *string) *cobra.Command {
+func newLogoutCmd(serverURL *string, insecureTLS *bool) *cobra.Command {
 	return &cobra.Command{
 		Use:   "logout",
 		Short: "Revoke the local FreeTunnel token and clear saved credentials",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cl, cfg, err := resolveClient(*serverURL)
+			cl, cfg, err := resolveClient(*serverURL, *insecureTLS)
 			if err != nil {
 				return err
 			}
@@ -544,12 +553,12 @@ func newLogoutCmd(serverURL *string) *cobra.Command {
 	}
 }
 
-func newWhoAmICmd(serverURL *string) *cobra.Command {
+func newWhoAmICmd(serverURL *string, insecureTLS *bool) *cobra.Command {
 	return &cobra.Command{
 		Use:   "whoami",
 		Short: "Show your linked GitHub account and current token info",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cl, _, err := resolveClient(*serverURL)
+			cl, _, err := resolveClient(*serverURL, *insecureTLS)
 			if err != nil {
 				return err
 			}
@@ -577,7 +586,7 @@ func newWhoAmICmd(serverURL *string) *cobra.Command {
 	}
 }
 
-func newDomainsCmd(serverURL *string) *cobra.Command {
+func newDomainsCmd(serverURL *string, insecureTLS *bool) *cobra.Command {
 	domainsCmd := &cobra.Command{
 		Use:   "domains",
 		Short: "Manage your own verified domains",
@@ -588,7 +597,7 @@ func newDomainsCmd(serverURL *string) *cobra.Command {
 			Use:   "list",
 			Short: "List verified domains owned by your account",
 			RunE: func(cmd *cobra.Command, args []string) error {
-				cl, _, err := resolveClient(*serverURL)
+				cl, _, err := resolveClient(*serverURL, *insecureTLS)
 				if err != nil {
 					return err
 				}
@@ -617,7 +626,7 @@ func newDomainsCmd(serverURL *string) *cobra.Command {
 			Short: "Check TXT domain verification status or print required TXT records",
 			Args:  cobra.MinimumNArgs(1),
 			RunE: func(cmd *cobra.Command, args []string) error {
-				cl, _, err := resolveClient(*serverURL)
+				cl, _, err := resolveClient(*serverURL, *insecureTLS)
 				if err != nil {
 					return err
 				}
@@ -653,7 +662,7 @@ func newDomainsCmd(serverURL *string) *cobra.Command {
 			Short: "Remove one of your verified domains",
 			Args:  cobra.ExactArgs(1),
 			RunE: func(cmd *cobra.Command, args []string) error {
-				cl, _, err := resolveClient(*serverURL)
+				cl, _, err := resolveClient(*serverURL, *insecureTLS)
 				if err != nil {
 					return err
 				}

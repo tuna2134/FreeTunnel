@@ -139,7 +139,21 @@ func (s *Server) HTTPHandler() http.Handler {
 	})
 }
 
-// ProxyHandler returns the pure public HTTP/HTTPS reverse proxy handler (used for ports 80 and 443).
+// PublicHTTPHandler returns the handler for public ports 80 and 443.
+// In addition to reverse-proxying public HTTP(S) traffic, it also accepts authenticated
+// `Upgrade: freetunnel` connections on /api/v1/tunnel/connect so end users behind restrictive
+// firewalls (allowing only outbound 80/443) can run `free-tunnel up` over standard HTTPS/443.
+func (s *Server) PublicHTTPHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/tunnel/connect" && strings.EqualFold(r.Header.Get("Upgrade"), tunnel.UpgradeProtocol) {
+			s.handleTunnelConnect(w, r)
+			return
+		}
+		s.proxy.ServeHTTP(w, r)
+	})
+}
+
+// ProxyHandler returns the pure public HTTP/HTTPS reverse proxy handler.
 func (s *Server) ProxyHandler() http.Handler {
 	return s.proxy
 }
@@ -149,7 +163,7 @@ func (s *Server) Registry() *Registry {
 	return s.registry
 }
 
-// CheckDomainVerified queries the Controller over gRPC (used by autocert HostPolicy).
+// CheckDomainVerified queries the Controller over gRPC.
 func (s *Server) CheckDomainVerified(ctx context.Context, domain string) (bool, error) {
 	rpcCtx, cancel := context.WithTimeout(s.withInternalAuth(ctx), 5*time.Second)
 	defer cancel()
@@ -160,6 +174,28 @@ func (s *Server) CheckDomainVerified(ctx context.Context, domain string) (bool, 
 		return false, err
 	}
 	return resp.GetVerified(), nil
+}
+
+// CheckTLSAllowedDomain checks whether autocert may issue a certificate for domain on this Tunnel Server:
+// allows this node's own CNAMEDomain / TunnelPublicURL hostname as well as any user-verified domain in Controller bbolt.
+func (s *Server) CheckTLSAllowedDomain(ctx context.Context, domain string) (bool, error) {
+	d := extractHost(domain)
+	if d != "" {
+		if cname := extractHost(s.cfg.CNAMEDomain); cname != "" && d == cname {
+			return true, nil
+		}
+		if s.cfg.TunnelPublicURL != "" {
+			if raw := strings.TrimPrefix(strings.TrimPrefix(s.cfg.TunnelPublicURL, "https://"), "http://"); raw != "" {
+				if idx := strings.IndexByte(raw, '/'); idx >= 0 {
+					raw = raw[:idx]
+				}
+				if pubHost := extractHost(raw); pubHost != "" && d == pubHost {
+					return true, nil
+				}
+			}
+		}
+	}
+	return s.CheckDomainVerified(ctx, domain)
 }
 
 func (s *Server) resolveClusterRoute(ctx context.Context, domain string) (*controlv1.RouteEntry, bool) {

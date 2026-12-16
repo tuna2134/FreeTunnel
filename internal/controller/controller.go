@@ -48,7 +48,7 @@ type Config struct {
 
 // Controller is the FreeTunnel Control Plane.
 // It owns bbolt persistence, independent Admin auth, GitHub user auth, multi-token lifecycle,
-// CNAME verification, the HTTP API, and the internal gRPC server.
+// TXT domain verification, the HTTP API, and the internal gRPC server.
 type Controller struct {
 	cfg      Config
 	store    *store.Store
@@ -56,7 +56,8 @@ type Controller struct {
 	verifier *dns.Verifier
 	cluster  *ClusterState
 	logger   *log.Logger
-	mux      *http.ServeMux
+	mux      *http.ServeMux // Full API (User + Admin) — served on internal/management port 8000
+	userMux  *http.ServeMux // General User API only — safe to expose publicly on ports 80/443
 }
 
 // New constructs a Controller instance.
@@ -85,14 +86,22 @@ func New(cfg Config, st *store.Store, gh *auth.GitHubClient, verifier *dns.Verif
 		cluster:  newClusterState(),
 		logger:   cfg.Logger,
 		mux:      http.NewServeMux(),
+		userMux:  http.NewServeMux(),
 	}
 	c.registerRoutes()
 	return c
 }
 
-// HTTPHandler returns the HTTP handler for the Control API and GitHub OAuth endpoints.
+// HTTPHandler returns the full HTTP handler (User API + Admin API), served on port 8000.
 func (c *Controller) HTTPHandler() http.Handler {
 	return c.mux
+}
+
+// PublicUserHTTPHandler returns an HTTP handler restricted strictly to general user endpoints
+// (GitHub OAuth, user tokens, user domains, user tunnels, info, healthz) without /api/v1/admin/*.
+// Safe to expose on standard public ports 80/443 so end users behind restrictive firewalls can connect.
+func (c *Controller) PublicUserHTTPHandler() http.Handler {
+	return c.userMux
 }
 
 // Cluster returns the live gRPC-synchronized cluster state (nodes & tunnels).
@@ -116,40 +125,48 @@ func (c *Controller) tunnelServerEndpoints() []api.TunnelServerEndpoint {
 }
 
 func (c *Controller) registerRoutes() {
-	c.mux.HandleFunc("/healthz", c.handleHealthz)
-	c.mux.HandleFunc("/api/v1/info", c.handleInfo)
+	c.registerUserRoutes(c.mux)
+	c.registerAdminRoutes(c.mux)
+	c.registerUserRoutes(c.userMux)
+}
+
+func (c *Controller) registerUserRoutes(m *http.ServeMux) {
+	m.HandleFunc("/healthz", c.handleHealthz)
+	m.HandleFunc("/api/v1/info", c.handleInfo)
 
 	// Regular GitHub User authentication endpoints
-	c.mux.HandleFunc("/api/v1/auth/login", c.handleAuthLoginStart)
-	c.mux.HandleFunc("/api/v1/auth/login/", c.handleAuthLoginPoll)
-	c.mux.HandleFunc("/api/v1/auth/github-token", c.handleAuthGitHubToken)
-	c.mux.HandleFunc("/api/v1/auth/me", c.handleAuthMe)
-	c.mux.HandleFunc("/api/v1/auth/logout", c.handleAuthLogout)
-	c.mux.HandleFunc("/auth/github/start", c.handleGitHubOAuthStart)
-	c.mux.HandleFunc("/auth/github/callback", c.handleGitHubOAuthCallback)
+	m.HandleFunc("/api/v1/auth/login", c.handleAuthLoginStart)
+	m.HandleFunc("/api/v1/auth/login/", c.handleAuthLoginPoll)
+	m.HandleFunc("/api/v1/auth/github-token", c.handleAuthGitHubToken)
+	m.HandleFunc("/api/v1/auth/me", c.handleAuthMe)
+	m.HandleFunc("/api/v1/auth/logout", c.handleAuthLogout)
+	m.HandleFunc("/auth/github/start", c.handleGitHubOAuthStart)
+	m.HandleFunc("/auth/github/callback", c.handleGitHubOAuthCallback)
 
 	// User-scoped endpoints (strictly limited to the authenticated GitHub user's own tokens, domains, and tunnels)
-	c.mux.HandleFunc("/api/v1/tokens", c.handleUserTokens)
-	c.mux.HandleFunc("/api/v1/tokens/", c.handleUserTokenItem)
-	c.mux.HandleFunc("/api/v1/domains", c.handleDomains)
-	c.mux.HandleFunc("/api/v1/domains/verify", c.handleDomainsVerify)
-	c.mux.HandleFunc("/api/v1/domains/", c.handleDomainItem)
-	c.mux.HandleFunc("/api/v1/tunnels", c.handleUserTunnels)
-	c.mux.HandleFunc("/api/v1/tunnels/", c.handleUserTunnelItem)
+	m.HandleFunc("/api/v1/tokens", c.handleUserTokens)
+	m.HandleFunc("/api/v1/tokens/", c.handleUserTokenItem)
+	m.HandleFunc("/api/v1/domains", c.handleDomains)
+	m.HandleFunc("/api/v1/domains/verify", c.handleDomainsVerify)
+	m.HandleFunc("/api/v1/domains/", c.handleDomainItem)
+	m.HandleFunc("/api/v1/tunnels", c.handleUserTunnels)
+	m.HandleFunc("/api/v1/tunnels/", c.handleUserTunnelItem)
+}
 
+func (c *Controller) registerAdminRoutes(m *http.ServeMux) {
 	// Independent Admin authentication & management endpoints (never accepts GitHub user tokens)
-	c.mux.HandleFunc("/api/v1/admin/auth/login", c.handleAdminAuthLogin)
-	c.mux.HandleFunc("/api/v1/admin/auth/logout", c.handleAdminAuthLogout)
-	c.mux.HandleFunc("/api/v1/admin/auth/me", c.handleAdminAuthMe)
-	c.mux.HandleFunc("/api/v1/admin/admins", c.handleAdminAccounts)
-	c.mux.HandleFunc("/api/v1/admin/admins/", c.handleAdminAccountItem)
-	c.mux.HandleFunc("/api/v1/admin/users", c.handleAdminUsers)
-	c.mux.HandleFunc("/api/v1/admin/users/", c.handleAdminUserItem)
-	c.mux.HandleFunc("/api/v1/admin/domains", c.handleAdminDomains)
-	c.mux.HandleFunc("/api/v1/admin/domains/", c.handleAdminDomainItem)
-	c.mux.HandleFunc("/api/v1/admin/tunnels", c.handleAdminTunnels)
-	c.mux.HandleFunc("/api/v1/admin/tunnels/", c.handleAdminTunnelItem)
-	c.mux.HandleFunc("/api/v1/admin/nodes", c.handleAdminNodes)
+	m.HandleFunc("/api/v1/admin/auth/login", c.handleAdminAuthLogin)
+	m.HandleFunc("/api/v1/admin/auth/logout", c.handleAdminAuthLogout)
+	m.HandleFunc("/api/v1/admin/auth/me", c.handleAdminAuthMe)
+	m.HandleFunc("/api/v1/admin/admins", c.handleAdminAccounts)
+	m.HandleFunc("/api/v1/admin/admins/", c.handleAdminAccountItem)
+	m.HandleFunc("/api/v1/admin/users", c.handleAdminUsers)
+	m.HandleFunc("/api/v1/admin/users/", c.handleAdminUserItem)
+	m.HandleFunc("/api/v1/admin/domains", c.handleAdminDomains)
+	m.HandleFunc("/api/v1/admin/domains/", c.handleAdminDomainItem)
+	m.HandleFunc("/api/v1/admin/tunnels", c.handleAdminTunnels)
+	m.HandleFunc("/api/v1/admin/tunnels/", c.handleAdminTunnelItem)
+	m.HandleFunc("/api/v1/admin/nodes", c.handleAdminNodes)
 }
 
 func (c *Controller) handleHealthz(w http.ResponseWriter, _ *http.Request) {
