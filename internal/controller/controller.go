@@ -1,4 +1,4 @@
-package server
+package controller
 
 import (
 	"context"
@@ -12,45 +12,44 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hashicorp/yamux"
-
+	"github.com/tuna2134/FreeTunnel/internal/api"
 	"github.com/tuna2134/FreeTunnel/internal/auth"
 	"github.com/tuna2134/FreeTunnel/internal/dns"
 	"github.com/tuna2134/FreeTunnel/internal/store"
-	"github.com/tuna2134/FreeTunnel/internal/tunnel"
 	"github.com/tuna2134/FreeTunnel/internal/tunnelfile"
 )
 
-// Config holds configuration for the FreeTunnel control and proxy server.
+// Config configures the FreeTunnel Controller (Control Plane).
 type Config struct {
-	// ControlBaseURL is the externally reachable base URL of the control API (used for GitHub OAuth callbacks).
+	// ControlBaseURL is the externally reachable base URL of the Controller HTTP API (for GitHub OAuth callbacks).
 	ControlBaseURL string
-	// VerifyBaseDomain is the base domain used in CNAME verification targets:
-	// <token>.verify.<VerifyBaseDomain>
+	// TunnelServerURL is the default externally reachable URL of the Tunnel Server where `free-tunnel up` connects.
+	// If empty, the Controller advertises the public URL reported by a connected Tunnel Server node over gRPC.
+	TunnelServerURL string
+	// VerifyBaseDomain is the base domain used in CNAME verification targets (<token>.verify.<VerifyBaseDomain>).
 	VerifyBaseDomain string
-	// AdminGitHubUsers is the list of GitHub logins automatically assigned the "admin" role.
+	// AdminGitHubUsers is the list of GitHub usernames automatically granted the "admin" role.
 	AdminGitHubUsers []string
-	// PublicBaseURL is informational.
-	PublicBaseURL string
+	// InternalToken is an optional shared secret required from Tunnel Servers connecting over gRPC.
+	InternalToken string
 	Logger        *log.Logger
 }
 
-// Server combines the FreeTunnel control plane (GitHub auth, RBAC, domain verification, tunnel upgrade)
-// with the public HTTP/HTTPS proxy handler.
-type Server struct {
+// Controller is the FreeTunnel Control Plane.
+// It owns bbolt persistence, GitHub auth, RBAC, CNAME verification, the HTTP API, and the internal gRPC server.
+type Controller struct {
 	cfg         Config
 	adminLogins map[string]struct{}
 	store       *store.Store
 	github      *auth.GitHubClient
 	verifier    *dns.Verifier
-	registry    *Registry
+	cluster     *ClusterState
 	logger      *log.Logger
 	mux         *http.ServeMux
-	proxy       *ProxyHandler
 }
 
-// New constructs a FreeTunnel Server instance.
-func New(cfg Config, st *store.Store, gh *auth.GitHubClient, verifier *dns.Verifier) *Server {
+// New constructs a Controller instance.
+func New(cfg Config, st *store.Store, gh *auth.GitHubClient, verifier *dns.Verifier) *Controller {
 	if cfg.VerifyBaseDomain == "" {
 		cfg.VerifyBaseDomain = "freetunnel.local"
 	}
@@ -69,96 +68,104 @@ func New(cfg Config, st *store.Store, gh *auth.GitHubClient, verifier *dns.Verif
 		}
 	}
 
-	reg := NewRegistry()
-	s := &Server{
+	c := &Controller{
 		cfg:         cfg,
 		adminLogins: adminLogins,
 		store:       st,
 		github:      gh,
 		verifier:    verifier,
-		registry:    reg,
+		cluster:     newClusterState(),
 		logger:      cfg.Logger,
 		mux:         http.NewServeMux(),
-		proxy: &ProxyHandler{
-			Registry: reg,
-			Logger:   cfg.Logger,
-		},
 	}
-	s.registerRoutes()
-	return s
+	c.registerRoutes()
+	return c
 }
 
-// ControlHandler returns the HTTP handler for the control API, GitHub OAuth, and tunnel connect endpoints.
-func (s *Server) ControlHandler() http.Handler {
-	return s.mux
+// HTTPHandler returns the HTTP handler for the Control API and GitHub OAuth endpoints.
+func (c *Controller) HTTPHandler() http.Handler {
+	return c.mux
 }
 
-// ProxyHandler returns the HTTP handler for public incoming traffic.
-func (s *Server) ProxyHandler() http.Handler {
-	return s.proxy
+// Cluster returns the live gRPC-synchronized cluster state (nodes & tunnels).
+func (c *Controller) Cluster() *ClusterState {
+	return c.cluster
 }
 
-// Registry returns the active tunnel registry.
-func (s *Server) Registry() *Registry {
-	return s.registry
-}
-
-func (s *Server) isBootstrapAdmin(githubLogin string) bool {
-	_, ok := s.adminLogins[strings.ToLower(strings.TrimSpace(githubLogin))]
+func (c *Controller) isBootstrapAdmin(githubLogin string) bool {
+	_, ok := c.adminLogins[strings.ToLower(strings.TrimSpace(githubLogin))]
 	return ok
 }
 
-func (s *Server) registerRoutes() {
-	s.mux.HandleFunc("/healthz", s.handleHealthz)
+func (c *Controller) tunnelServerURL() string {
+	if u := strings.TrimRight(strings.TrimSpace(c.cfg.TunnelServerURL), "/"); u != "" {
+		return u
+	}
+	return c.cluster.DefaultTunnelServerURL()
+}
+
+func (c *Controller) registerRoutes() {
+	c.mux.HandleFunc("/healthz", c.handleHealthz)
+	c.mux.HandleFunc("/api/v1/info", c.handleInfo)
 
 	// Authentication endpoints
-	s.mux.HandleFunc("/api/v1/auth/login", s.handleAuthLoginStart)
-	s.mux.HandleFunc("/api/v1/auth/login/", s.handleAuthLoginPoll)
-	s.mux.HandleFunc("/api/v1/auth/github-token", s.handleAuthGitHubToken)
-	s.mux.HandleFunc("/api/v1/auth/me", s.handleAuthMe)
-	s.mux.HandleFunc("/api/v1/auth/logout", s.handleAuthLogout)
-	s.mux.HandleFunc("/auth/github/start", s.handleGitHubOAuthStart)
-	s.mux.HandleFunc("/auth/github/callback", s.handleGitHubOAuthCallback)
+	c.mux.HandleFunc("/api/v1/auth/login", c.handleAuthLoginStart)
+	c.mux.HandleFunc("/api/v1/auth/login/", c.handleAuthLoginPoll)
+	c.mux.HandleFunc("/api/v1/auth/github-token", c.handleAuthGitHubToken)
+	c.mux.HandleFunc("/api/v1/auth/me", c.handleAuthMe)
+	c.mux.HandleFunc("/api/v1/auth/logout", c.handleAuthLogout)
+	c.mux.HandleFunc("/auth/github/start", c.handleGitHubOAuthStart)
+	c.mux.HandleFunc("/auth/github/callback", c.handleGitHubOAuthCallback)
 
 	// User-scoped endpoints (strictly limited to the authenticated user's own domains & tunnels)
-	s.mux.HandleFunc("/api/v1/domains", s.handleDomains)
-	s.mux.HandleFunc("/api/v1/domains/verify", s.handleDomainsVerify)
-	s.mux.HandleFunc("/api/v1/domains/", s.handleDomainItem)
-	s.mux.HandleFunc("/api/v1/tunnels", s.handleUserTunnels)
-	s.mux.HandleFunc("/api/v1/tunnels/", s.handleUserTunnelItem)
-	s.mux.HandleFunc("/api/v1/tunnel/connect", s.handleTunnelConnect)
+	c.mux.HandleFunc("/api/v1/domains", c.handleDomains)
+	c.mux.HandleFunc("/api/v1/domains/verify", c.handleDomainsVerify)
+	c.mux.HandleFunc("/api/v1/domains/", c.handleDomainItem)
+	c.mux.HandleFunc("/api/v1/tunnels", c.handleUserTunnels)
+	c.mux.HandleFunc("/api/v1/tunnels/", c.handleUserTunnelItem)
 
 	// Admin-only endpoints (strictly require role == "admin")
-	s.mux.HandleFunc("/api/v1/admin/users", s.handleAdminUsers)
-	s.mux.HandleFunc("/api/v1/admin/users/", s.handleAdminUserItem)
-	s.mux.HandleFunc("/api/v1/admin/domains", s.handleAdminDomains)
-	s.mux.HandleFunc("/api/v1/admin/domains/", s.handleAdminDomainItem)
-	s.mux.HandleFunc("/api/v1/admin/tunnels", s.handleAdminTunnels)
-	s.mux.HandleFunc("/api/v1/admin/tunnels/", s.handleAdminTunnelItem)
+	c.mux.HandleFunc("/api/v1/admin/users", c.handleAdminUsers)
+	c.mux.HandleFunc("/api/v1/admin/users/", c.handleAdminUserItem)
+	c.mux.HandleFunc("/api/v1/admin/domains", c.handleAdminDomains)
+	c.mux.HandleFunc("/api/v1/admin/domains/", c.handleAdminDomainItem)
+	c.mux.HandleFunc("/api/v1/admin/tunnels", c.handleAdminTunnels)
+	c.mux.HandleFunc("/api/v1/admin/tunnels/", c.handleAdminTunnelItem)
+	c.mux.HandleFunc("/api/v1/admin/nodes", c.handleAdminNodes)
 }
 
-func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+func (c *Controller) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "component": "controller"})
 }
 
-// POST /api/v1/auth/login
-func (s *Server) handleAuthLoginStart(w http.ResponseWriter, r *http.Request) {
+func (c *Controller) handleInfo(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"tunnel_server_url":  c.tunnelServerURL(),
+		"verify_base_domain": c.cfg.VerifyBaseDomain,
+	})
+}
+
+func (c *Controller) handleAuthLoginStart(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if !s.github.OAuthConfigured() {
-		writeError(w, http.StatusServiceUnavailable, "GitHub OAuth is not configured on this server (set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET, or use --github-token)")
+	if !c.github.OAuthConfigured() {
+		writeError(w, http.StatusServiceUnavailable, "GitHub OAuth is not configured on this controller (set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET, or use --github-token)")
 		return
 	}
 
-	sess, err := s.store.CreateLoginSession(10 * time.Minute)
+	sess, err := c.store.CreateLoginSession(10 * time.Minute)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to create login session")
 		return
 	}
 
-	baseURL := s.resolveControlBaseURL(r)
+	baseURL := c.resolveControlBaseURL(r)
 	authURL := fmt.Sprintf("%s/auth/github/start?session=%s", baseURL, sess.ID)
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -168,8 +175,7 @@ func (s *Server) handleAuthLoginStart(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// GET /api/v1/auth/login/{session_id}
-func (s *Server) handleAuthLoginPoll(w http.ResponseWriter, r *http.Request) {
+func (c *Controller) handleAuthLoginPoll(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
@@ -180,7 +186,7 @@ func (s *Server) handleAuthLoginPoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sess, err := s.store.GetLoginSession(sessionID)
+	sess, err := c.store.GetLoginSession(sessionID)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "login session not found")
 		return
@@ -195,18 +201,16 @@ func (s *Server) handleAuthLoginPoll(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if sess.Status != "completed" {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"status": "pending",
-		})
+		writeJSON(w, http.StatusOK, map[string]any{"status": "pending"})
 		return
 	}
 
-	user, err := s.store.GetUser(sess.UserID)
+	user, err := c.store.GetUser(sess.UserID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load user")
 		return
 	}
-	_ = s.store.ConsumeLoginSession(sess.ID)
+	_ = c.store.ConsumeLoginSession(sess.ID)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status": "completed",
@@ -215,8 +219,7 @@ func (s *Server) handleAuthLoginPoll(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// GET /auth/github/start?session=<id>
-func (s *Server) handleGitHubOAuthStart(w http.ResponseWriter, r *http.Request) {
+func (c *Controller) handleGitHubOAuthStart(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
@@ -227,14 +230,14 @@ func (s *Server) handleGitHubOAuthStart(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	sess, err := s.store.GetLoginSession(sessionID)
+	sess, err := c.store.GetLoginSession(sessionID)
 	if err != nil {
 		http.Error(w, "invalid or expired login session", http.StatusBadRequest)
 		return
 	}
 
-	redirectURI := s.resolveControlBaseURL(r) + "/auth/github/callback"
-	authorizeURL, err := s.github.BuildAuthorizeURL(sess.State, redirectURI)
+	redirectURI := c.resolveControlBaseURL(r) + "/auth/github/callback"
+	authorizeURL, err := c.github.BuildAuthorizeURL(sess.State, redirectURI)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
@@ -242,8 +245,7 @@ func (s *Server) handleGitHubOAuthStart(w http.ResponseWriter, r *http.Request) 
 	http.Redirect(w, r, authorizeURL, http.StatusFound)
 }
 
-// GET /auth/github/callback?code=...&state=...
-func (s *Server) handleGitHubOAuthCallback(w http.ResponseWriter, r *http.Request) {
+func (c *Controller) handleGitHubOAuthCallback(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
@@ -261,30 +263,30 @@ func (s *Server) handleGitHubOAuthCallback(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	sess, err := s.store.FindLoginSessionByState(state)
+	sess, err := c.store.FindLoginSessionByState(state)
 	if err != nil {
 		http.Error(w, "invalid or expired OAuth state", http.StatusBadRequest)
 		return
 	}
 
-	redirectURI := s.resolveControlBaseURL(r) + "/auth/github/callback"
-	accessToken, err := s.github.ExchangeCode(r.Context(), code, redirectURI)
+	redirectURI := c.resolveControlBaseURL(r) + "/auth/github/callback"
+	accessToken, err := c.github.ExchangeCode(r.Context(), code, redirectURI)
 	if err != nil {
-		s.logger.Printf("GitHub OAuth code exchange failed: %v", err)
+		c.logger.Printf("GitHub OAuth code exchange failed: %v", err)
 		http.Error(w, "failed to exchange GitHub authorization code", http.StatusBadGateway)
 		return
 	}
 
-	ghUser, err := s.github.FetchUser(r.Context(), accessToken)
+	ghUser, err := c.github.FetchUser(r.Context(), accessToken)
 	if err != nil {
-		s.logger.Printf("GitHub FetchUser failed: %v", err)
+		c.logger.Printf("GitHub FetchUser failed: %v", err)
 		http.Error(w, "failed to fetch GitHub user profile", http.StatusBadGateway)
 		return
 	}
 
-	user, err := s.store.UpsertGitHubUser(
+	user, err := c.store.UpsertGitHubUser(
 		ghUser.ID, ghUser.Login, ghUser.Name, ghUser.Email, ghUser.AvatarURL,
-		s.isBootstrapAdmin(ghUser.Login),
+		c.isBootstrapAdmin(ghUser.Login),
 	)
 	if err != nil {
 		http.Error(w, "failed to save user", http.StatusInternalServerError)
@@ -295,13 +297,13 @@ func (s *Server) handleGitHubOAuthCallback(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	apiToken, err := s.store.CreateAPIToken(user.ID, "github-oauth")
+	apiToken, err := c.store.CreateAPIToken(user.ID, "github-oauth")
 	if err != nil {
 		http.Error(w, "failed to issue API token", http.StatusInternalServerError)
 		return
 	}
 
-	if err := s.store.CompleteLoginSession(sess.ID, user.ID, user.GitHubLogin, apiToken); err != nil {
+	if err := c.store.CompleteLoginSession(sess.ID, user.ID, user.GitHubLogin, apiToken); err != nil {
 		http.Error(w, "failed to complete login session", http.StatusInternalServerError)
 		return
 	}
@@ -319,8 +321,7 @@ func (s *Server) handleGitHubOAuthCallback(w http.ResponseWriter, r *http.Reques
 </html>`, html.EscapeString(user.GitHubLogin), html.EscapeString(user.Role))
 }
 
-// POST /api/v1/auth/github-token
-func (s *Server) handleAuthGitHubToken(w http.ResponseWriter, r *http.Request) {
+func (c *Controller) handleAuthGitHubToken(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
@@ -338,15 +339,15 @@ func (s *Server) handleAuthGitHubToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ghUser, err := s.github.FetchUser(r.Context(), req.GitHubToken)
+	ghUser, err := c.github.FetchUser(r.Context(), req.GitHubToken)
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, fmt.Sprintf("GitHub authentication failed: %v", err))
 		return
 	}
 
-	user, err := s.store.UpsertGitHubUser(
+	user, err := c.store.UpsertGitHubUser(
 		ghUser.ID, ghUser.Login, ghUser.Name, ghUser.Email, ghUser.AvatarURL,
-		s.isBootstrapAdmin(ghUser.Login),
+		c.isBootstrapAdmin(ghUser.Login),
 	)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to save user")
@@ -361,7 +362,7 @@ func (s *Server) handleAuthGitHubToken(w http.ResponseWriter, r *http.Request) {
 	if label == "" {
 		label = "github-token"
 	}
-	apiToken, err := s.store.CreateAPIToken(user.ID, label)
+	apiToken, err := c.store.CreateAPIToken(user.ID, label)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to issue API token")
 		return
@@ -373,59 +374,44 @@ func (s *Server) handleAuthGitHubToken(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// GET /api/v1/auth/me
-func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
+func (c *Controller) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	user, _, ok := s.authenticate(w, r)
+	user, _, ok := c.authenticate(w, r)
 	if !ok {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"user": user})
 }
 
-// POST /api/v1/auth/logout
-func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+func (c *Controller) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	_, rawToken, ok := s.authenticate(w, r)
+	_, rawToken, ok := c.authenticate(w, r)
 	if !ok {
 		return
 	}
-	if err := s.store.RevokeToken(rawToken); err != nil {
+	if err := c.store.RevokeToken(rawToken); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to revoke token")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "logged_out"})
 }
 
-// DomainVerificationStatus describes verification state and required CNAME instructions for a domain.
-type DomainVerificationStatus struct {
-	Domain          string `json:"domain"`
-	Verified        bool   `json:"verified"`
-	AlreadyVerified bool   `json:"already_verified,omitempty"`
-	Conflict        bool   `json:"conflict,omitempty"`
-	CNAMEHost       string `json:"cname_host,omitempty"`
-	CNAMETarget     string `json:"cname_target,omitempty"`
-	ObservedCNAME   string `json:"observed_cname,omitempty"`
-	Message         string `json:"message,omitempty"`
-}
-
-// GET /api/v1/domains (user's own domains only)
-func (s *Server) handleDomains(w http.ResponseWriter, r *http.Request) {
+func (c *Controller) handleDomains(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	user, _, ok := s.authenticate(w, r)
+	user, _, ok := c.authenticate(w, r)
 	if !ok {
 		return
 	}
-	domains, err := s.store.ListUserDomains(user.ID)
+	domains, err := c.store.ListUserDomains(user.ID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to list domains")
 		return
@@ -436,13 +422,12 @@ func (s *Server) handleDomains(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"domains": domains})
 }
 
-// POST /api/v1/domains/verify (user's own domains only)
-func (s *Server) handleDomainsVerify(w http.ResponseWriter, r *http.Request) {
+func (c *Controller) handleDomainsVerify(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	user, _, ok := s.authenticate(w, r)
+	user, _, ok := c.authenticate(w, r)
 	if !ok {
 		return
 	}
@@ -465,7 +450,7 @@ func (s *Server) handleDomainsVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	results := make([]DomainVerificationStatus, 0, len(targets))
+	results := make([]api.DomainVerificationStatus, 0, len(targets))
 	allVerified := true
 	hasConflict := false
 
@@ -475,7 +460,7 @@ func (s *Server) handleDomainsVerify(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		st, err := s.verifyOrChallengeDomain(r.Context(), user.ID, domain)
+		st, err := c.verifyOrChallengeDomain(r.Context(), user.ID, domain)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -494,18 +479,18 @@ func (s *Server) handleDomainsVerify(w http.ResponseWriter, r *http.Request) {
 		statusCode = http.StatusConflict
 	}
 	writeJSON(w, statusCode, map[string]any{
-		"all_verified": allVerified,
-		"results":      results,
+		"all_verified":      allVerified,
+		"tunnel_server_url": c.tunnelServerURL(),
+		"results":           results,
 	})
 }
 
-// DELETE /api/v1/domains/{domain} (user's own domain only)
-func (s *Server) handleDomainItem(w http.ResponseWriter, r *http.Request) {
+func (c *Controller) handleDomainItem(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodDelete {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	user, _, ok := s.authenticate(w, r)
+	user, _, ok := c.authenticate(w, r)
 	if !ok {
 		return
 	}
@@ -514,7 +499,7 @@ func (s *Server) handleDomainItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	err := s.store.DeleteDomain(user.ID, domain)
+	err := c.store.DeleteDomain(user.ID, domain)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "domain not found")
 		return
@@ -527,32 +512,30 @@ func (s *Server) handleDomainItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to delete domain")
 		return
 	}
-	s.registry.RemoveDomain(domain)
+	c.cluster.BroadcastRemoveDomain(domain)
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": domain})
 }
 
-// GET /api/v1/tunnels (user's own active tunnels only)
-func (s *Server) handleUserTunnels(w http.ResponseWriter, r *http.Request) {
+func (c *Controller) handleUserTunnels(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	user, _, ok := s.authenticate(w, r)
+	user, _, ok := c.authenticate(w, r)
 	if !ok {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"tunnels": s.registry.ListByUser(user.ID),
+		"tunnels": c.cluster.ListTunnelsByUser(user.ID),
 	})
 }
 
-// DELETE /api/v1/tunnels/{id} (disconnects user's own active tunnel only)
-func (s *Server) handleUserTunnelItem(w http.ResponseWriter, r *http.Request) {
+func (c *Controller) handleUserTunnelItem(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodDelete {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	user, _, ok := s.authenticate(w, r)
+	user, _, ok := c.authenticate(w, r)
 	if !ok {
 		return
 	}
@@ -561,7 +544,7 @@ func (s *Server) handleUserTunnelItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "missing tunnel id")
 		return
 	}
-	err := s.registry.DisconnectByUser(user.ID, tunnelID)
+	err := c.cluster.DisconnectTunnelByUser(user.ID, tunnelID)
 	if errors.Is(err, ErrTunnelNotFound) {
 		writeError(w, http.StatusNotFound, "tunnel not found")
 		return
@@ -577,16 +560,15 @@ func (s *Server) handleUserTunnelItem(w http.ResponseWriter, r *http.Request) {
 // Admin-only handlers (strictly require RoleAdmin)
 // =============================================================================
 
-// GET /api/v1/admin/users
-func (s *Server) handleAdminUsers(w http.ResponseWriter, r *http.Request) {
+func (c *Controller) handleAdminUsers(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if _, ok := s.requireAdmin(w, r); !ok {
+	if _, ok := c.requireAdmin(w, r); !ok {
 		return
 	}
-	users, err := s.store.ListUsers()
+	users, err := c.store.ListUsers()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to list users")
 		return
@@ -597,10 +579,8 @@ func (s *Server) handleAdminUsers(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"users": users})
 }
 
-// PUT /api/v1/admin/users/{id}/role
-// PUT /api/v1/admin/users/{id}/disabled
-func (s *Server) handleAdminUserItem(w http.ResponseWriter, r *http.Request) {
-	adminUser, ok := s.requireAdmin(w, r)
+func (c *Controller) handleAdminUserItem(w http.ResponseWriter, r *http.Request) {
+	adminUser, ok := c.requireAdmin(w, r)
 	if !ok {
 		return
 	}
@@ -630,7 +610,7 @@ func (s *Server) handleAdminUserItem(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "administrators cannot demote themselves")
 			return
 		}
-		updated, err := s.store.SetUserRole(targetUserID, req.Role)
+		updated, err := c.store.SetUserRole(targetUserID, req.Role)
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "user not found")
 			return
@@ -657,7 +637,7 @@ func (s *Server) handleAdminUserItem(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "administrators cannot disable themselves")
 			return
 		}
-		updated, err := s.store.SetUserDisabled(targetUserID, req.Disabled)
+		updated, err := c.store.SetUserDisabled(targetUserID, req.Disabled)
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "user not found")
 			return
@@ -667,7 +647,7 @@ func (s *Server) handleAdminUserItem(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if req.Disabled {
-			s.registry.DisconnectAllForUser(targetUserID)
+			c.cluster.BroadcastDisconnectUser(targetUserID)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"user": updated})
 
@@ -676,16 +656,15 @@ func (s *Server) handleAdminUserItem(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// GET /api/v1/admin/domains
-func (s *Server) handleAdminDomains(w http.ResponseWriter, r *http.Request) {
+func (c *Controller) handleAdminDomains(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if _, ok := s.requireAdmin(w, r); !ok {
+	if _, ok := c.requireAdmin(w, r); !ok {
 		return
 	}
-	domains, err := s.store.ListAllDomains()
+	domains, err := c.store.ListAllDomains()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to list domains")
 		return
@@ -696,13 +675,12 @@ func (s *Server) handleAdminDomains(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"domains": domains})
 }
 
-// DELETE /api/v1/admin/domains/{domain}
-func (s *Server) handleAdminDomainItem(w http.ResponseWriter, r *http.Request) {
+func (c *Controller) handleAdminDomainItem(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodDelete {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if _, ok := s.requireAdmin(w, r); !ok {
+	if _, ok := c.requireAdmin(w, r); !ok {
 		return
 	}
 	domain := tunnelfile.NormalizeDomain(strings.TrimPrefix(r.URL.Path, "/api/v1/admin/domains/"))
@@ -710,7 +688,7 @@ func (s *Server) handleAdminDomainItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	err := s.store.AdminDeleteDomain(domain)
+	err := c.store.AdminDeleteDomain(domain)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "domain not found")
 		return
@@ -719,31 +697,29 @@ func (s *Server) handleAdminDomainItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to delete domain")
 		return
 	}
-	s.registry.RemoveDomain(domain)
+	c.cluster.BroadcastRemoveDomain(domain)
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": domain})
 }
 
-// GET /api/v1/admin/tunnels
-func (s *Server) handleAdminTunnels(w http.ResponseWriter, r *http.Request) {
+func (c *Controller) handleAdminTunnels(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if _, ok := s.requireAdmin(w, r); !ok {
+	if _, ok := c.requireAdmin(w, r); !ok {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"tunnels": s.registry.ListAll(),
+		"tunnels": c.cluster.ListAllTunnels(),
 	})
 }
 
-// DELETE /api/v1/admin/tunnels/{id}
-func (s *Server) handleAdminTunnelItem(w http.ResponseWriter, r *http.Request) {
+func (c *Controller) handleAdminTunnelItem(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodDelete {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if _, ok := s.requireAdmin(w, r); !ok {
+	if _, ok := c.requireAdmin(w, r); !ok {
 		return
 	}
 	tunnelID := strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/api/v1/admin/tunnels/"))
@@ -751,20 +727,32 @@ func (s *Server) handleAdminTunnelItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "missing tunnel id")
 		return
 	}
-	if err := s.registry.DisconnectAdmin(tunnelID); errors.Is(err, ErrTunnelNotFound) {
+	if err := c.cluster.DisconnectTunnelAdmin(tunnelID); errors.Is(err, ErrTunnelNotFound) {
 		writeError(w, http.StatusNotFound, "tunnel not found")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"disconnected": tunnelID})
 }
 
-// verifyOrChallengeDomain checks bbolt first; if not yet verified, it checks DNS CNAME and persists verification on match.
-func (s *Server) verifyOrChallengeDomain(ctx context.Context, userID, domain string) (DomainVerificationStatus, error) {
-	existing, err := s.store.GetDomain(domain)
+func (c *Controller) handleAdminNodes(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if _, ok := c.requireAdmin(w, r); !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"nodes": c.cluster.ListNodes(),
+	})
+}
+
+func (c *Controller) verifyOrChallengeDomain(ctx context.Context, userID, domain string) (api.DomainVerificationStatus, error) {
+	existing, err := c.store.GetDomain(domain)
 	if err == nil {
 		if existing.Verified {
 			if existing.UserID == userID {
-				return DomainVerificationStatus{
+				return api.DomainVerificationStatus{
 					Domain:          domain,
 					Verified:        true,
 					AlreadyVerified: true,
@@ -773,7 +761,7 @@ func (s *Server) verifyOrChallengeDomain(ctx context.Context, userID, domain str
 					Message:         "domain already verified",
 				}, nil
 			}
-			return DomainVerificationStatus{
+			return api.DomainVerificationStatus{
 				Domain:   domain,
 				Verified: false,
 				Conflict: true,
@@ -781,12 +769,12 @@ func (s *Server) verifyOrChallengeDomain(ctx context.Context, userID, domain str
 			}, nil
 		}
 	} else if !errors.Is(err, store.ErrNotFound) {
-		return DomainVerificationStatus{}, err
+		return api.DomainVerificationStatus{}, err
 	}
 
-	ch, err := s.store.GetOrCreateDomainChallenge(userID, domain, s.cfg.VerifyBaseDomain)
+	ch, err := c.store.GetOrCreateDomainChallenge(userID, domain, c.cfg.VerifyBaseDomain)
 	if errors.Is(err, store.ErrDomainOwnedByOthers) {
-		return DomainVerificationStatus{
+		return api.DomainVerificationStatus{
 			Domain:   domain,
 			Verified: false,
 			Conflict: true,
@@ -794,23 +782,23 @@ func (s *Server) verifyOrChallengeDomain(ctx context.Context, userID, domain str
 		}, nil
 	}
 	if err != nil {
-		return DomainVerificationStatus{}, err
+		return api.DomainVerificationStatus{}, err
 	}
 
-	res := s.verifier.CheckCNAME(ctx, domain, ch.CNAMEHost, ch.CNAMETarget)
+	res := c.verifier.CheckCNAME(ctx, domain, ch.CNAMEHost, ch.CNAMETarget)
 	if res.Verified {
-		if _, err := s.store.MarkDomainVerified(userID, domain, ch.CNAMEHost, ch.CNAMETarget); err != nil {
+		if _, err := c.store.MarkDomainVerified(userID, domain, ch.CNAMEHost, ch.CNAMETarget); err != nil {
 			if errors.Is(err, store.ErrDomainOwnedByOthers) {
-				return DomainVerificationStatus{
+				return api.DomainVerificationStatus{
 					Domain:   domain,
 					Verified: false,
 					Conflict: true,
 					Message:  "domain is already verified by another account",
 				}, nil
 			}
-			return DomainVerificationStatus{}, err
+			return api.DomainVerificationStatus{}, err
 		}
-		return DomainVerificationStatus{
+		return api.DomainVerificationStatus{
 			Domain:        domain,
 			Verified:      true,
 			CNAMEHost:     ch.CNAMEHost,
@@ -820,7 +808,7 @@ func (s *Server) verifyOrChallengeDomain(ctx context.Context, userID, domain str
 		}, nil
 	}
 
-	return DomainVerificationStatus{
+	return api.DomainVerificationStatus{
 		Domain:        domain,
 		Verified:      false,
 		CNAMEHost:     ch.CNAMEHost,
@@ -830,108 +818,7 @@ func (s *Server) verifyOrChallengeDomain(ctx context.Context, userID, domain str
 	}, nil
 }
 
-// GET /api/v1/tunnel/connect
-func (s *Server) handleTunnelConnect(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	user, _, ok := s.authenticate(w, r)
-	if !ok {
-		return
-	}
-
-	rawDomains := strings.Split(r.Header.Get(tunnel.HeaderDomains), ",")
-	domains := make([]string, 0, len(rawDomains))
-	seen := make(map[string]struct{})
-	for _, raw := range rawDomains {
-		d := tunnelfile.NormalizeDomain(raw)
-		if d == "" {
-			continue
-		}
-		if err := tunnelfile.ValidateDomain(d); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		if _, dup := seen[d]; dup {
-			continue
-		}
-		seen[d] = struct{}{}
-		domains = append(domains, d)
-	}
-	if len(domains) == 0 {
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("missing %s header", tunnel.HeaderDomains))
-		return
-	}
-
-	var unverified []DomainVerificationStatus
-	for _, d := range domains {
-		st, err := s.verifyOrChallengeDomain(r.Context(), user.ID, d)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		if !st.Verified {
-			unverified = append(unverified, st)
-		}
-	}
-	if len(unverified) > 0 {
-		writeJSON(w, http.StatusForbidden, map[string]any{
-			"error":              "domain ownership verification required",
-			"unverified_domains": unverified,
-		})
-		return
-	}
-
-	if !strings.EqualFold(r.Header.Get("Upgrade"), tunnel.UpgradeProtocol) {
-		writeError(w, http.StatusUpgradeRequired, fmt.Sprintf("expected Upgrade: %s", tunnel.UpgradeProtocol))
-		return
-	}
-
-	hijacker, ok := w.(http.Hijacker)
-	if !ok {
-		writeError(w, http.StatusInternalServerError, "server does not support connection hijacking")
-		return
-	}
-
-	conn, rw, err := hijacker.Hijack()
-	if err != nil {
-		s.logger.Printf("hijack failed: %v", err)
-		return
-	}
-
-	resp := fmt.Sprintf("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: %s\r\n\r\n", tunnel.UpgradeProtocol)
-	if _, err := rw.WriteString(resp); err != nil {
-		_ = conn.Close()
-		return
-	}
-	if err := rw.Flush(); err != nil {
-		_ = conn.Close()
-		return
-	}
-
-	bconn := tunnel.NewBufferedConn(conn, rw.Reader)
-	ymCfg := yamux.DefaultConfig()
-	ymCfg.EnableKeepAlive = true
-	ymCfg.KeepAliveInterval = 20 * time.Second
-	ymCfg.LogOutput = io.Discard
-
-	session, err := yamux.Client(bconn, ymCfg)
-	if err != nil {
-		s.logger.Printf("yamux init failed: %v", err)
-		_ = conn.Close()
-		return
-	}
-
-	active := s.registry.Register(user.ID, user.GitHubLogin, domains, session)
-	s.logger.Printf("tunnel connected: user=@%s role=%s domains=%v id=%s", user.GitHubLogin, user.Role, domains, active.ID)
-
-	<-session.CloseChan()
-	s.registry.Unregister(active)
-	s.logger.Printf("tunnel disconnected: user=@%s domains=%v id=%s", user.GitHubLogin, domains, active.ID)
-}
-
-func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*store.User, string, bool) {
+func (c *Controller) authenticate(w http.ResponseWriter, r *http.Request) (*store.User, string, bool) {
 	header := strings.TrimSpace(r.Header.Get("Authorization"))
 	if !strings.HasPrefix(strings.ToLower(header), "bearer ") {
 		writeError(w, http.StatusUnauthorized, "missing or invalid Authorization bearer token")
@@ -942,7 +829,7 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*store.Us
 		writeError(w, http.StatusUnauthorized, "empty bearer token")
 		return nil, "", false
 	}
-	user, err := s.store.AuthenticateToken(rawToken)
+	user, err := c.store.AuthenticateToken(rawToken)
 	if errors.Is(err, store.ErrUserDisabled) {
 		writeError(w, http.StatusForbidden, "account is disabled by an administrator")
 		return nil, "", false
@@ -954,8 +841,8 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*store.Us
 	return user, rawToken, true
 }
 
-func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) (*store.User, bool) {
-	user, _, ok := s.authenticate(w, r)
+func (c *Controller) requireAdmin(w http.ResponseWriter, r *http.Request) (*store.User, bool) {
+	user, _, ok := c.authenticate(w, r)
 	if !ok {
 		return nil, false
 	}
@@ -966,9 +853,9 @@ func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) (*store.Us
 	return user, true
 }
 
-func (s *Server) resolveControlBaseURL(r *http.Request) string {
-	if s.cfg.ControlBaseURL != "" {
-		return strings.TrimRight(s.cfg.ControlBaseURL, "/")
+func (c *Controller) resolveControlBaseURL(r *http.Request) string {
+	if c.cfg.ControlBaseURL != "" {
+		return strings.TrimRight(c.cfg.ControlBaseURL, "/")
 	}
 	scheme := "http"
 	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {

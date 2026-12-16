@@ -1,4 +1,4 @@
-package server
+package tunnelserver
 
 import (
 	"context"
@@ -21,11 +21,13 @@ import (
 
 	"golang.org/x/crypto/acme/autocert"
 
-	"github.com/tuna2134/FreeTunnel/internal/store"
 	"github.com/tuna2134/FreeTunnel/internal/tunnelfile"
 )
 
-// ProxyHandler routes incoming public HTTP/HTTPS traffic to active client tunnels by Host header.
+// DomainCheckFunc checks whether a domain is verified (backed by Controller gRPC CheckDomainVerified).
+type DomainCheckFunc func(ctx context.Context, domain string) (bool, error)
+
+// ProxyHandler routes incoming public HTTP/HTTPS traffic to active yamux tunnels by Host header.
 type ProxyHandler struct {
 	Registry *Registry
 	Logger   *log.Logger
@@ -86,7 +88,7 @@ func extractHost(hostport string) string {
 	return tunnelfile.NormalizeDomain(h)
 }
 
-// TLSOptions configures HTTPS termination for the public proxy listener.
+// TLSOptions configures HTTPS termination for the Tunnel Server's public proxy listener.
 type TLSOptions struct {
 	AutoCert     bool
 	AutoCertDir  string
@@ -97,7 +99,8 @@ type TLSOptions struct {
 }
 
 // BuildTLSConfig builds a *tls.Config and an optional ACME HTTP-01 challenge handler.
-func BuildTLSConfig(opts TLSOptions, st *store.Store) (*tls.Config, http.Handler, error) {
+// When AutoCert is enabled, checkDomain verifies domain ownership via the Controller over gRPC.
+func BuildTLSConfig(opts TLSOptions, checkDomain DomainCheckFunc) (*tls.Config, http.Handler, error) {
 	if opts.CertFile != "" || opts.KeyFile != "" {
 		if opts.CertFile == "" || opts.KeyFile == "" {
 			return nil, nil, fmt.Errorf("both tls-cert and tls-key must be provided")
@@ -113,6 +116,9 @@ func BuildTLSConfig(opts TLSOptions, st *store.Store) (*tls.Config, http.Handler
 	}
 
 	if opts.AutoCert {
+		if checkDomain == nil {
+			return nil, nil, fmt.Errorf("autocert requires a domain verification checker")
+		}
 		cacheDir := opts.AutoCertDir
 		if cacheDir == "" {
 			cacheDir = "./freetunnel-certs"
@@ -123,7 +129,7 @@ func BuildTLSConfig(opts TLSOptions, st *store.Store) (*tls.Config, http.Handler
 			Email:  opts.AutoCertMail,
 			HostPolicy: func(ctx context.Context, host string) error {
 				domain := tunnelfile.NormalizeDomain(host)
-				verified, err := st.IsDomainVerified(domain)
+				verified, err := checkDomain(ctx, domain)
 				if err != nil {
 					return err
 				}

@@ -15,8 +15,8 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/tuna2134/FreeTunnel/internal/api"
 	"github.com/tuna2134/FreeTunnel/internal/client"
-	"github.com/tuna2134/FreeTunnel/internal/server"
 	"github.com/tuna2134/FreeTunnel/internal/tunnelfile"
 )
 
@@ -38,7 +38,7 @@ func newRootCmd() *cobra.Command {
 		SilenceErrors: true,
 	}
 
-	rootCmd.PersistentFlags().StringVar(&serverURL, "server", "", "FreeTunnel control server URL (defaults to saved config or http://127.0.0.1:4040)")
+	rootCmd.PersistentFlags().StringVar(&serverURL, "server", "", "FreeTunnel Controller URL (defaults to saved config or http://127.0.0.1:4040)")
 
 	rootCmd.AddCommand(
 		newUpCmd(&serverURL),
@@ -66,11 +66,12 @@ func resolveClient(serverOverride string) (*client.Client, *client.Config, error
 
 func newUpCmd(serverURL *string) *cobra.Command {
 	var (
-		filePath       string
-		noWait         bool
-		verifyInterval time.Duration
-		reconnect      bool
-		insecureTLS    bool
+		filePath        string
+		tunnelServerURL string
+		noWait          bool
+		verifyInterval  time.Duration
+		reconnect       bool
+		insecureTLS     bool
 	)
 
 	cmd := &cobra.Command{
@@ -93,6 +94,9 @@ func newUpCmd(serverURL *string) *cobra.Command {
 			if cfg.Token == "" {
 				return fmt.Errorf("not logged in — run `free-tunnel login` first to link your GitHub account")
 			}
+			if strings.TrimSpace(tunnelServerURL) != "" {
+				cl.TunnelServerURL = strings.TrimSpace(tunnelServerURL)
+			}
 			if insecureTLS {
 				cl.TLSConfig = &tls.Config{InsecureSkipVerify: true}
 			}
@@ -106,8 +110,12 @@ func newUpCmd(serverURL *string) *cobra.Command {
 			domains := tf.Domains()
 			fmt.Printf("Loaded %s (%d domain(s))\n", path, len(domains))
 
-			if err := ensureDomainsVerified(ctx, cl, domains, noWait, verifyInterval); err != nil {
+			discoveredTunnelURL, err := ensureDomainsVerified(ctx, cl, domains, noWait, verifyInterval)
+			if err != nil {
 				return err
+			}
+			if cl.TunnelServerURL == "" && discoveredTunnelURL != "" {
+				cl.TunnelServerURL = discoveredTunnelURL
 			}
 
 			for {
@@ -138,24 +146,25 @@ func newUpCmd(serverURL *string) *cobra.Command {
 	}
 
 	cmd.Flags().StringVarP(&filePath, "file", "f", "", "Path to TunnelFile (defaults to ./TunnelFile)")
+	cmd.Flags().StringVar(&tunnelServerURL, "tunnel-server", "", "Optional Tunnel Server URL override (auto-discovered from Controller if omitted)")
 	cmd.Flags().BoolVar(&noWait, "no-wait", false, "Exit immediately if any domain fails CNAME verification instead of polling")
 	cmd.Flags().DurationVar(&verifyInterval, "verify-interval", 5*time.Second, "Interval between DNS CNAME verification retries")
 	cmd.Flags().BoolVar(&reconnect, "reconnect", true, "Automatically reconnect if the tunnel drops")
-	cmd.Flags().BoolVar(&insecureTLS, "insecure", false, "Skip TLS certificate verification when connecting to the control server")
+	cmd.Flags().BoolVar(&insecureTLS, "insecure", false, "Skip TLS certificate verification when connecting to the Tunnel Server")
 
 	return cmd
 }
 
-func ensureDomainsVerified(ctx context.Context, cl *client.Client, domains []string, noWait bool, interval time.Duration) error {
+func ensureDomainsVerified(ctx context.Context, cl *client.Client, domains []string, noWait bool, interval time.Duration) (string, error) {
 	printedNotice := false
 	for {
 		resp, err := cl.VerifyDomains(ctx, domains)
 		if err != nil {
-			return fmt.Errorf("verify domains: %w", err)
+			return "", fmt.Errorf("verify domains: %w", err)
 		}
 
 		var conflicts []string
-		var pending []server.DomainVerificationStatus
+		var pending []api.DomainVerificationStatus
 		for _, r := range resp.Results {
 			if r.Conflict {
 				conflicts = append(conflicts, fmt.Sprintf("%s: %s", r.Domain, r.Message))
@@ -165,7 +174,7 @@ func ensureDomainsVerified(ctx context.Context, cl *client.Client, domains []str
 		}
 
 		if len(conflicts) > 0 {
-			return fmt.Errorf("domain ownership conflict:\n  %s", strings.Join(conflicts, "\n  "))
+			return "", fmt.Errorf("domain ownership conflict:\n  %s", strings.Join(conflicts, "\n  "))
 		}
 
 		if len(pending) == 0 && resp.AllVerified {
@@ -176,7 +185,7 @@ func ensureDomainsVerified(ctx context.Context, cl *client.Client, domains []str
 					fmt.Printf("  [ok] %s (verified via CNAME %s -> %s)\n", r.Domain, r.CNAMEHost, r.CNAMETarget)
 				}
 			}
-			return nil
+			return resp.TunnelServerURL, nil
 		}
 
 		if !printedNotice {
@@ -187,19 +196,19 @@ func ensureDomainsVerified(ctx context.Context, cl *client.Client, domains []str
 		}
 
 		if noWait {
-			return fmt.Errorf("one or more domains are not yet verified via CNAME")
+			return "", fmt.Errorf("one or more domains are not yet verified via CNAME")
 		}
 
 		fmt.Printf("Waiting for CNAME record propagation (retrying every %s, Ctrl+C to cancel)...\n", interval)
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return "", ctx.Err()
 		case <-time.After(interval):
 		}
 	}
 }
 
-func printCNAMEInstructions(items []server.DomainVerificationStatus) {
+func printCNAMEInstructions(items []api.DomainVerificationStatus) {
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
 	_, _ = fmt.Fprintln(tw, "  DOMAIN\tTYPE\tHOST\tTARGET")
 	for _, it := range items {
@@ -235,10 +244,10 @@ func newTunnelsCmd(serverURL *string) *cobra.Command {
 					return nil
 				}
 				tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-				_, _ = fmt.Fprintln(tw, "ID\tDOMAINS\tCONNECTED AT")
+				_, _ = fmt.Fprintln(tw, "ID\tNODE\tDOMAINS\tCONNECTED AT")
 				for _, t := range list {
-					_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\n",
-						t.ID, strings.Join(t.Domains, ","), t.ConnectedAt.Format(time.RFC3339))
+					_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n",
+						t.ID, t.NodeID, strings.Join(t.Domains, ","), t.ConnectedAt.Format(time.RFC3339))
 				}
 				_ = tw.Flush()
 				return nil
@@ -374,12 +383,12 @@ func newWhoAmICmd(serverURL *string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			fmt.Printf("Server:   %s\n", cl.ServerURL)
-			fmt.Printf("User ID:  %s\n", user.ID)
-			fmt.Printf("GitHub:   @%s (ID: %d)\n", user.GitHubLogin, user.GitHubID)
-			fmt.Printf("Role:     %s\n", user.Role)
+			fmt.Printf("Controller: %s\n", cl.ServerURL)
+			fmt.Printf("User ID:    %s\n", user.ID)
+			fmt.Printf("GitHub:     @%s (ID: %d)\n", user.GitHubLogin, user.GitHubID)
+			fmt.Printf("Role:       %s\n", user.Role)
 			if user.Email != "" {
-				fmt.Printf("Email:    %s\n", user.Email)
+				fmt.Printf("Email:      %s\n", user.Email)
 			}
 			return nil
 		},
@@ -436,7 +445,7 @@ func newDomainsCmd(serverURL *string) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				var pending []server.DomainVerificationStatus
+				var pending []api.DomainVerificationStatus
 				for _, r := range resp.Results {
 					if r.Verified {
 						fmt.Printf("[verified] %s (%s)\n", r.Domain, r.Message)

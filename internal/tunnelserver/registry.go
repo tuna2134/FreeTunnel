@@ -1,36 +1,23 @@
-package server
+package tunnelserver
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"net/http"
-	"sort"
 	"sync"
 	"time"
 
 	"github.com/hashicorp/yamux"
+
+	"github.com/tuna2134/FreeTunnel/internal/api"
 	"github.com/tuna2134/FreeTunnel/internal/tunnel"
 )
 
-var (
-	ErrTunnelNotFound  = errors.New("tunnel not found")
-	ErrTunnelForbidden = errors.New("tunnel belongs to another user")
-)
-
-// TunnelInfo is a public-safe snapshot of an active tunnel session.
-type TunnelInfo struct {
-	ID          string    `json:"id"`
-	UserID      string    `json:"user_id"`
-	GitHubLogin string    `json:"github_login"`
-	Domains     []string  `json:"domains"`
-	ConnectedAt time.Time `json:"connected_at"`
-}
-
-// ActiveTunnel represents a live multiplexed tunnel session serving one or more verified domains.
+// ActiveTunnel represents a live multiplexed yamux tunnel session hosted on this Tunnel Server node.
 type ActiveTunnel struct {
 	ID          string
+	NodeID      string
 	UserID      string
 	GitHubLogin string
 	Domains     []string
@@ -40,9 +27,10 @@ type ActiveTunnel struct {
 }
 
 // Info returns a snapshot of this tunnel's metadata.
-func (t *ActiveTunnel) Info() TunnelInfo {
-	return TunnelInfo{
+func (t *ActiveTunnel) Info() api.TunnelInfo {
+	return api.TunnelInfo{
 		ID:          t.ID,
+		NodeID:      t.NodeID,
 		UserID:      t.UserID,
 		GitHubLogin: t.GitHubLogin,
 		Domains:     append([]string(nil), t.Domains...),
@@ -60,27 +48,32 @@ func (t *ActiveTunnel) Close() {
 	}
 }
 
-// Registry maps normalized domain names and tunnel IDs to their currently active tunnel sessions.
+// Registry maps normalized domains and tunnel IDs to active yamux sessions on this Tunnel Server node.
 type Registry struct {
+	nodeID  string
 	mu      sync.RWMutex
 	byHost  map[string]*ActiveTunnel
 	byID    map[string]*ActiveTunnel
 	counter uint64
 }
 
-// NewRegistry creates an empty active tunnel registry.
-func NewRegistry() *Registry {
+// NewRegistry creates an empty node-local tunnel registry.
+func NewRegistry(nodeID string) *Registry {
+	if nodeID == "" {
+		nodeID = "edge-1"
+	}
 	return &Registry{
+		nodeID: nodeID,
 		byHost: make(map[string]*ActiveTunnel),
 		byID:   make(map[string]*ActiveTunnel),
 	}
 }
 
-// Register binds domains to a newly established yamux session and returns the ActiveTunnel.
+// Register binds domains to a newly established yamux session.
 func (r *Registry) Register(userID, githubLogin string, domains []string, session *yamux.Session) *ActiveTunnel {
 	r.mu.Lock()
 	r.counter++
-	id := fmt.Sprintf("tun_%d", r.counter)
+	id := fmt.Sprintf("%s-tun_%d", r.nodeID, r.counter)
 
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -107,6 +100,7 @@ func (r *Registry) Register(userID, githubLogin string, domains []string, sessio
 
 	at := &ActiveTunnel{
 		ID:          id,
+		NodeID:      r.nodeID,
 		UserID:      userID,
 		GitHubLogin: githubLogin,
 		Domains:     append([]string(nil), domains...),
@@ -123,7 +117,7 @@ func (r *Registry) Register(userID, githubLogin string, domains []string, sessio
 	return at
 }
 
-// Unregister removes domains and ID owned by at (without disturbing newer sessions that replaced a host).
+// Unregister removes domains and ID owned by at.
 func (r *Registry) Unregister(at *ActiveTunnel) {
 	if at == nil {
 		return
@@ -139,13 +133,6 @@ func (r *Registry) Unregister(at *ActiveTunnel) {
 	at.Close()
 }
 
-// RemoveDomain detaches a single domain from the registry (e.g. when a domain is deleted).
-func (r *Registry) RemoveDomain(domain string) {
-	r.mu.Lock()
-	delete(r.byHost, domain)
-	r.mu.Unlock()
-}
-
 // Lookup returns the active tunnel serving the given normalized domain.
 func (r *Registry) Lookup(domain string) (*ActiveTunnel, bool) {
 	r.mu.RLock()
@@ -157,63 +144,33 @@ func (r *Registry) Lookup(domain string) (*ActiveTunnel, bool) {
 	return at, true
 }
 
-// ListByUser returns active tunnels owned strictly by userID.
-func (r *Registry) ListByUser(userID string) []TunnelInfo {
+// Snapshot returns all currently active tunnels on this node (used to re-sync with Controller after reconnect).
+func (r *Registry) Snapshot() []api.TunnelInfo {
 	r.mu.RLock()
-	out := make([]TunnelInfo, 0)
-	for _, at := range r.byID {
-		if at != nil && !at.Session.IsClosed() && at.UserID == userID {
-			out = append(out, at.Info())
-		}
-	}
-	r.mu.RUnlock()
-	sortTunnels(out)
-	return out
-}
-
-// ListAll returns all active tunnels across all users (admin operation).
-func (r *Registry) ListAll() []TunnelInfo {
-	r.mu.RLock()
-	out := make([]TunnelInfo, 0, len(r.byID))
+	out := make([]api.TunnelInfo, 0, len(r.byID))
 	for _, at := range r.byID {
 		if at != nil && !at.Session.IsClosed() {
 			out = append(out, at.Info())
 		}
 	}
 	r.mu.RUnlock()
-	sortTunnels(out)
 	return out
 }
 
-// DisconnectByUser disconnects a tunnel only if it is owned by userID.
-func (r *Registry) DisconnectByUser(userID, tunnelID string) error {
+// DisconnectTunnel closes and unregisters a specific tunnel ID.
+func (r *Registry) DisconnectTunnel(tunnelID string) bool {
 	r.mu.RLock()
 	at, ok := r.byID[tunnelID]
 	r.mu.RUnlock()
 	if !ok || at == nil {
-		return ErrTunnelNotFound
-	}
-	if at.UserID != userID {
-		return ErrTunnelForbidden
+		return false
 	}
 	r.Unregister(at)
-	return nil
+	return true
 }
 
-// DisconnectAdmin forcibly disconnects any tunnel by ID (admin operation).
-func (r *Registry) DisconnectAdmin(tunnelID string) error {
-	r.mu.RLock()
-	at, ok := r.byID[tunnelID]
-	r.mu.RUnlock()
-	if !ok || at == nil {
-		return ErrTunnelNotFound
-	}
-	r.Unregister(at)
-	return nil
-}
-
-// DisconnectAllForUser disconnects all active tunnels belonging to userID (e.g. when disabled by admin).
-func (r *Registry) DisconnectAllForUser(userID string) {
+// DisconnectUser closes and unregisters all active tunnels belonging to userID.
+func (r *Registry) DisconnectUser(userID string) int {
 	r.mu.RLock()
 	var targets []*ActiveTunnel
 	for _, at := range r.byID {
@@ -225,13 +182,12 @@ func (r *Registry) DisconnectAllForUser(userID string) {
 	for _, at := range targets {
 		r.Unregister(at)
 	}
+	return len(targets)
 }
 
-func sortTunnels(list []TunnelInfo) {
-	sort.Slice(list, func(i, j int) bool {
-		if list[i].ConnectedAt.Equal(list[j].ConnectedAt) {
-			return list[i].ID < list[j].ID
-		}
-		return list[i].ConnectedAt.Before(list[j].ConnectedAt)
-	})
+// RemoveDomain detaches a single domain from active routing on this node.
+func (r *Registry) RemoveDomain(domain string) {
+	r.mu.Lock()
+	delete(r.byHost, domain)
+	r.mu.Unlock()
 }

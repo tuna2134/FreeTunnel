@@ -18,22 +18,27 @@ import (
 
 	"github.com/hashicorp/yamux"
 
-	"github.com/tuna2134/FreeTunnel/internal/server"
+	"github.com/tuna2134/FreeTunnel/internal/api"
 	"github.com/tuna2134/FreeTunnel/internal/store"
 	"github.com/tuna2134/FreeTunnel/internal/tunnel"
 	"github.com/tuna2134/FreeTunnel/internal/tunnelfile"
 )
 
-// Client communicates with the FreeTunnel control plane and bridges tunneled streams to local services.
+// Client communicates with the FreeTunnel Controller HTTP API and opens multiplexed tunnels
+// to a FreeTunnel Tunnel Server node.
 type Client struct {
-	ServerURL  string
-	Token      string
-	HTTPClient *http.Client
-	TLSConfig  *tls.Config
-	Logf       func(format string, args ...any)
+	// ServerURL is the Controller HTTP API base URL (e.g. http://127.0.0.1:4040).
+	ServerURL string
+	// TunnelServerURL optionally overrides the Tunnel Server URL used for yamux connections.
+	// When empty, it is auto-discovered from the Controller (/api/v1/info or /api/v1/domains/verify).
+	TunnelServerURL string
+	Token           string
+	HTTPClient      *http.Client
+	TLSConfig       *tls.Config
+	Logf            func(format string, args ...any)
 }
 
-// New creates a new FreeTunnel Client targeting serverURL.
+// New creates a new FreeTunnel Client targeting the Controller at serverURL.
 func New(serverURL, token string) *Client {
 	return &Client{
 		ServerURL:  strings.TrimRight(strings.TrimSpace(serverURL), "/"),
@@ -55,15 +60,22 @@ type AuthResult struct {
 	User  *store.User `json:"user"`
 }
 
-// VerifyResponse mirrors POST /api/v1/domains/verify response.
-type VerifyResponse struct {
-	AllVerified bool                              `json:"all_verified"`
-	Results     []server.DomainVerificationStatus `json:"results"`
+// ControllerInfo holds discovery metadata returned by GET /api/v1/info.
+type ControllerInfo struct {
+	TunnelServerURL  string `json:"tunnel_server_url"`
+	VerifyBaseDomain string `json:"verify_base_domain"`
 }
 
-// UnverifiedDomainsError is returned when the server rejects a tunnel connection due to unverified domains.
+// VerifyResponse mirrors POST /api/v1/domains/verify response.
+type VerifyResponse struct {
+	AllVerified     bool                           `json:"all_verified"`
+	TunnelServerURL string                         `json:"tunnel_server_url,omitempty"`
+	Results         []api.DomainVerificationStatus `json:"results"`
+}
+
+// UnverifiedDomainsError is returned when the Tunnel Server rejects a tunnel due to unverified domains.
 type UnverifiedDomainsError struct {
-	Domains []server.DomainVerificationStatus
+	Domains []api.DomainVerificationStatus
 }
 
 func (e *UnverifiedDomainsError) Error() string {
@@ -72,6 +84,15 @@ func (e *UnverifiedDomainsError) Error() string {
 		names = append(names, d.Domain)
 	}
 	return fmt.Sprintf("domain ownership not verified: %s", strings.Join(names, ", "))
+}
+
+// Info queries GET /api/v1/info on the Controller.
+func (c *Client) Info(ctx context.Context) (*ControllerInfo, error) {
+	var resp ControllerInfo
+	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/info", nil, &resp, false); err != nil {
+		return nil, err
+	}
+	return &resp, nil
 }
 
 // StartGitHubOAuth initiates a server-side CLI OAuth session.
@@ -126,7 +147,7 @@ func (c *Client) LoginWithGitHubToken(ctx context.Context, githubToken, label st
 	return &resp, nil
 }
 
-// WhoAmI fetches the authenticated user profile from the server.
+// WhoAmI fetches the authenticated user profile from the Controller.
 func (c *Client) WhoAmI(ctx context.Context) (*store.User, error) {
 	var resp struct {
 		User *store.User `json:"user"`
@@ -137,7 +158,7 @@ func (c *Client) WhoAmI(ctx context.Context) (*store.User, error) {
 	return resp.User, nil
 }
 
-// Logout revokes the current token on the server.
+// Logout revokes the current token on the Controller.
 func (c *Client) Logout(ctx context.Context) error {
 	return c.doJSON(ctx, http.MethodPost, "/api/v1/auth/logout", nil, nil, true)
 }
@@ -182,7 +203,6 @@ func (c *Client) VerifyDomains(ctx context.Context, domains []string) (*VerifyRe
 		return nil, err
 	}
 
-	// Both 200 and 409 carry a structured VerifyResponse payload.
 	if httpResp.StatusCode == http.StatusOK || httpResp.StatusCode == http.StatusConflict {
 		if err := json.Unmarshal(body, &resp); err != nil {
 			return nil, fmt.Errorf("decode verify response: %w", err)
@@ -199,9 +219,9 @@ func (c *Client) DeleteDomain(ctx context.Context, domain string) error {
 }
 
 // ListMyTunnels returns active tunnels owned strictly by the authenticated user.
-func (c *Client) ListMyTunnels(ctx context.Context) ([]server.TunnelInfo, error) {
+func (c *Client) ListMyTunnels(ctx context.Context) ([]api.TunnelInfo, error) {
 	var resp struct {
-		Tunnels []server.TunnelInfo `json:"tunnels"`
+		Tunnels []api.TunnelInfo `json:"tunnels"`
 	}
 	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/tunnels", nil, &resp, true); err != nil {
 		return nil, err
@@ -270,9 +290,9 @@ func (c *Client) AdminDeleteDomain(ctx context.Context, domain string) error {
 }
 
 // AdminListTunnels returns all active tunnels across all users (requires admin role).
-func (c *Client) AdminListTunnels(ctx context.Context) ([]server.TunnelInfo, error) {
+func (c *Client) AdminListTunnels(ctx context.Context) ([]api.TunnelInfo, error) {
 	var resp struct {
-		Tunnels []server.TunnelInfo `json:"tunnels"`
+		Tunnels []api.TunnelInfo `json:"tunnels"`
 	}
 	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/admin/tunnels", nil, &resp, true); err != nil {
 		return nil, err
@@ -285,16 +305,31 @@ func (c *Client) AdminDisconnectTunnel(ctx context.Context, tunnelID string) err
 	return c.doJSON(ctx, http.MethodDelete, "/api/v1/admin/tunnels/"+url.PathEscape(tunnelID), nil, nil, true)
 }
 
-// ConnectAndServe opens a multiplexed yamux tunnel for all domains in tf and forwards
-// incoming streams to their configured local targets until ctx is cancelled or the tunnel drops.
-// If onConnected is non-nil, it is invoked once the tunnel handshake succeeds.
+// AdminListNodes returns all Tunnel Server nodes currently connected to the Controller over gRPC.
+func (c *Client) AdminListNodes(ctx context.Context) ([]api.NodeInfo, error) {
+	var resp struct {
+		Nodes []api.NodeInfo `json:"nodes"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/admin/nodes", nil, &resp, true); err != nil {
+		return nil, err
+	}
+	return resp.Nodes, nil
+}
+
+// ConnectAndServe resolves the Tunnel Server URL, opens a multiplexed yamux tunnel for all domains in tf,
+// and forwards incoming streams to their configured local targets until ctx is cancelled or the tunnel drops.
 func (c *Client) ConnectAndServe(ctx context.Context, tf tunnelfile.TunnelFile, onConnected func()) error {
 	domains := tf.Domains()
 	if len(domains) == 0 {
 		return fmt.Errorf("TunnelFile has no domains")
 	}
 
-	conn, br, err := c.dialAndUpgrade(ctx, domains)
+	targetServerURL, err := c.resolveTunnelServerURL(ctx)
+	if err != nil {
+		return err
+	}
+
+	conn, br, err := c.dialAndUpgrade(ctx, targetServerURL, domains)
 	if err != nil {
 		return err
 	}
@@ -305,14 +340,12 @@ func (c *Client) ConnectAndServe(ctx context.Context, tf tunnelfile.TunnelFile, 
 	ymCfg.KeepAliveInterval = 20 * time.Second
 	ymCfg.LogOutput = io.Discard
 
-	// Client acts as yamux Server so it accepts streams opened by the FreeTunnel server.
 	session, err := yamux.Server(bconn, ymCfg)
 	if err != nil {
 		_ = conn.Close()
 		return fmt.Errorf("start yamux session: %w", err)
 	}
 
-	// Close session when context is cancelled.
 	done := make(chan struct{})
 	go func() {
 		select {
@@ -349,10 +382,24 @@ func (c *Client) ConnectAndServe(ctx context.Context, tf tunnelfile.TunnelFile, 
 	}
 }
 
-func (c *Client) dialAndUpgrade(ctx context.Context, domains []string) (net.Conn, *bufio.Reader, error) {
-	u, err := url.Parse(c.ServerURL)
+func (c *Client) resolveTunnelServerURL(ctx context.Context) (string, error) {
+	if u := strings.TrimRight(strings.TrimSpace(c.TunnelServerURL), "/"); u != "" {
+		return u, nil
+	}
+	info, err := c.Info(ctx)
 	if err != nil {
-		return nil, nil, fmt.Errorf("invalid server URL %q: %w", c.ServerURL, err)
+		return "", fmt.Errorf("discover tunnel server from controller: %w", err)
+	}
+	if strings.TrimSpace(info.TunnelServerURL) == "" {
+		return "", errors.New("no tunnel server URL configured or connected to controller (pass --tunnel-server or start a free-tunnel-server node)")
+	}
+	return strings.TrimRight(strings.TrimSpace(info.TunnelServerURL), "/"), nil
+}
+
+func (c *Client) dialAndUpgrade(ctx context.Context, tunnelServerURL string, domains []string) (net.Conn, *bufio.Reader, error) {
+	u, err := url.Parse(tunnelServerURL)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid tunnel server URL %q: %w", tunnelServerURL, err)
 	}
 
 	host := u.Host
@@ -379,7 +426,7 @@ func (c *Client) dialAndUpgrade(ctx context.Context, domains []string) (net.Conn
 		}
 		rawConn, err := dialer.DialContext(ctx, "tcp", host)
 		if err != nil {
-			return nil, nil, fmt.Errorf("dial server %s: %w", host, err)
+			return nil, nil, fmt.Errorf("dial tunnel server %s: %w", host, err)
 		}
 		tconn := tls.Client(rawConn, tlsCfg)
 		if err := tconn.HandshakeContext(ctx); err != nil {
@@ -390,7 +437,7 @@ func (c *Client) dialAndUpgrade(ctx context.Context, domains []string) (net.Conn
 	} else {
 		rawConn, err := dialer.DialContext(ctx, "tcp", host)
 		if err != nil {
-			return nil, nil, fmt.Errorf("dial server %s: %w", host, err)
+			return nil, nil, fmt.Errorf("dial tunnel server %s: %w", host, err)
 		}
 		conn = rawConn
 	}
@@ -426,8 +473,8 @@ func (c *Client) dialAndUpgrade(ctx context.Context, domains []string) (net.Conn
 
 		if resp.StatusCode == http.StatusForbidden {
 			var forbidden struct {
-				Error             string                            `json:"error"`
-				UnverifiedDomains []server.DomainVerificationStatus `json:"unverified_domains"`
+				Error             string                         `json:"error"`
+				UnverifiedDomains []api.DomainVerificationStatus `json:"unverified_domains"`
 			}
 			if json.Unmarshal(body, &forbidden) == nil && len(forbidden.UnverifiedDomains) > 0 {
 				return nil, nil, &UnverifiedDomainsError{Domains: forbidden.UnverifiedDomains}
@@ -496,7 +543,6 @@ func bridgeConns(stream net.Conn, local net.Conn) {
 	var wg sync.WaitGroup
 	wg.Add(2)
 
-	// Tunnel -> Local
 	go func() {
 		defer wg.Done()
 		_, _ = io.Copy(local, stream)
@@ -505,7 +551,6 @@ func bridgeConns(stream net.Conn, local net.Conn) {
 		}
 	}()
 
-	// Local -> Tunnel
 	go func() {
 		defer wg.Done()
 		_, _ = io.Copy(stream, local)
