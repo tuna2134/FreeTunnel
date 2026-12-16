@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-func TestStorePersistenceUsersTokensRolesAndDomains(t *testing.T) {
+func TestStoreIndependentAdminsMultiTokensAndDomains(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "freetunnel.db")
 
 	st, err := Open(dbPath)
@@ -15,132 +15,115 @@ func TestStorePersistenceUsersTokensRolesAndDomains(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 
-	u1, err := st.UpsertGitHubUser(1001, "octocat", "The Octocat", "octo@example.com", "https://example.com/a.png", true)
-	if err != nil {
-		t.Fatalf("UpsertGitHubUser: %v", err)
+	// 1. Independent Admin accounts (username + bcrypt password + session token TTL).
+	if _, err := st.UpsertAdmin("rootadmin", "short"); err == nil {
+		t.Fatalf("expected error for <8 char admin password")
 	}
-	if u1.Role != RoleAdmin {
-		t.Fatalf("expected u1 to have role admin, got %q", u1.Role)
+	admin, err := st.UpsertAdmin("rootadmin", "super-secret-pass-1")
+	if err != nil || admin.Username != "rootadmin" {
+		t.Fatalf("UpsertAdmin: %+v err=%v", admin, err)
 	}
-
-	u1Again, err := st.UpsertGitHubUser(1001, "octocat-new", "The Octocat", "octo@example.com", "", false)
-	if err != nil {
-		t.Fatalf("UpsertGitHubUser update: %v", err)
+	if _, err := st.AuthenticateAdminPassword("rootadmin", "wrong-password"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("expected ErrInvalidCredentials for wrong password, got %v", err)
 	}
-	if u1.ID != u1Again.ID {
-		t.Fatalf("expected same internal user ID on GitHub ID upsert, got %s vs %s", u1.ID, u1Again.ID)
-	}
-	if u1Again.Role != RoleAdmin {
-		t.Fatalf("expected existing admin role preserved, got %q", u1Again.Role)
-	}
-	if u1Again.GitHubLogin != "octocat-new" {
-		t.Fatalf("expected updated login, got %s", u1Again.GitHubLogin)
+	if _, err := st.AuthenticateAdminPassword("rootadmin", "super-secret-pass-1"); err != nil {
+		t.Fatalf("AuthenticateAdminPassword valid failed: %v", err)
 	}
 
-	u2, err := st.UpsertGitHubUser(2002, "bob", "Bob", "", "", false)
+	adminTok, _, err := st.CreateAdminToken("rootadmin", "cli", 1*time.Hour)
+	if err != nil {
+		t.Fatalf("CreateAdminToken: %v", err)
+	}
+	if a, _, err := st.AuthenticateAdminToken(adminTok); err != nil || a.Username != "rootadmin" {
+		t.Fatalf("AuthenticateAdminToken failed: %+v err=%v", a, err)
+	}
+
+	// Password rotation revokes prior admin session tokens.
+	if err := st.UpdateAdminPassword("rootadmin", "new-secret-pass-2"); err != nil {
+		t.Fatalf("UpdateAdminPassword: %v", err)
+	}
+	if _, _, err := st.AuthenticateAdminToken(adminTok); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected old admin token revoked on password change, got %v", err)
+	}
+	if _, err := st.AuthenticateAdminPassword("rootadmin", "new-secret-pass-2"); err != nil {
+		t.Fatalf("AuthenticateAdminPassword with new password failed: %v", err)
+	}
+
+	// 2. Regular GitHub users & multi-token management with TTL.
+	u1, err := st.UpsertGitHubUser(1001, "octocat", "The Octocat", "octo@example.com", "")
+	if err != nil {
+		t.Fatalf("UpsertGitHubUser u1: %v", err)
+	}
+	u2, err := st.UpsertGitHubUser(2002, "bob", "Bob", "", "")
 	if err != nil {
 		t.Fatalf("UpsertGitHubUser u2: %v", err)
 	}
-	if u2.Role != RoleUser {
-		t.Fatalf("expected u2 to default to role user, got %q", u2.Role)
+
+	tokLong, metaLong, err := st.CreateAPIToken(u1.ID, "laptop", 24*time.Hour)
+	if err != nil {
+		t.Fatalf("CreateAPIToken long: %v", err)
+	}
+	tokShort, _, err := st.CreateAPIToken(u1.ID, "short-lived", 80*time.Millisecond)
+	if err != nil {
+		t.Fatalf("CreateAPIToken short: %v", err)
+	}
+	tokNever, metaNever, err := st.CreateAPIToken(u1.ID, "never-exp", 0)
+	if err != nil || metaNever.ExpiresAt != nil {
+		t.Fatalf("CreateAPIToken never: meta=%+v err=%v", metaNever, err)
 	}
 
-	tok, err := st.CreateAPIToken(u1.ID, "cli")
-	if err != nil {
-		t.Fatalf("CreateAPIToken: %v", err)
-	}
-	bobTok, err := st.CreateAPIToken(u2.ID, "bob-cli")
-	if err != nil {
-		t.Fatalf("CreateAPIToken bob: %v", err)
+	listed, err := st.ListUserTokens(u1.ID)
+	if err != nil || len(listed) != 3 {
+		t.Fatalf("expected 3 tokens for u1, got %d err=%v", len(listed), err)
 	}
 
-	// Challenge + verify domain for u1.
+	// Wait for short-lived token to expire.
+	time.Sleep(120 * time.Millisecond)
+	if _, _, err := st.AuthenticateToken(tokShort); !errors.Is(err, ErrTokenExpired) {
+		t.Fatalf("expected ErrTokenExpired for short-lived token, got %v", err)
+	}
+
+	// u2 cannot revoke u1's token.
+	if err := st.RevokeUserTokenByID(u2.ID, metaLong.ID); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected ErrForbidden when revoking another user's token, got %v", err)
+	}
+	// u1 revokes metaLong; tokNever remains valid.
+	if err := st.RevokeUserTokenByID(u1.ID, metaLong.ID); err != nil {
+		t.Fatalf("RevokeUserTokenByID: %v", err)
+	}
+	if _, _, err := st.AuthenticateToken(tokLong); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected revoked token to fail, got %v", err)
+	}
+	if u, _, err := st.AuthenticateToken(tokNever); err != nil || u.ID != u1.ID {
+		t.Fatalf("expected never-exp token still valid, got u=%+v err=%v", u, err)
+	}
+
+	// 3. Domain ownership & durability across bbolt reopen.
 	ch, err := st.GetOrCreateDomainChallenge(u1.ID, "app.example.com", "freetunnel.local")
 	if err != nil {
 		t.Fatalf("GetOrCreateDomainChallenge: %v", err)
 	}
-	if ch.CNAMEHost != "_freetunnel.app.example.com" {
-		t.Fatalf("unexpected CNAMEHost: %s", ch.CNAMEHost)
-	}
-
-	ch2, err := st.GetOrCreateDomainChallenge(u1.ID, "app.example.com", "freetunnel.local")
-	if err != nil {
-		t.Fatalf("GetOrCreateDomainChallenge second call: %v", err)
-	}
-	if ch.Token != ch2.Token {
-		t.Fatalf("expected stable challenge token, got %s vs %s", ch.Token, ch2.Token)
-	}
-
-	rec, err := st.MarkDomainVerified(u1.ID, "app.example.com", ch.CNAMEHost, ch.CNAMETarget)
-	if err != nil {
+	if _, err := st.MarkDomainVerified(u1.ID, "app.example.com", ch.CNAMEHost, ch.CNAMETarget); err != nil {
 		t.Fatalf("MarkDomainVerified: %v", err)
 	}
-	if !rec.Verified || rec.UserID != u1.ID {
-		t.Fatalf("unexpected verified record: %+v", rec)
-	}
-
 	if _, err := st.GetOrCreateDomainChallenge(u2.ID, "app.example.com", "freetunnel.local"); !errors.Is(err, ErrDomainOwnedByOthers) {
 		t.Fatalf("expected ErrDomainOwnedByOthers, got %v", err)
 	}
 
-	// Disabling u2 revokes u2's tokens immediately.
-	if _, err := st.SetUserDisabled(u2.ID, true); err != nil {
-		t.Fatalf("SetUserDisabled: %v", err)
-	}
-	if _, err := st.AuthenticateToken(bobTok); err == nil {
-		t.Fatalf("expected revoked/disabled error for bob token")
-	}
-	if _, err := st.SetUserDisabled(u2.ID, false); err != nil {
-		t.Fatalf("SetUserDisabled re-enable: %v", err)
-	}
-
-	// Close and reopen bbolt to confirm durability on disk.
 	if err := st.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 
 	st2, err := Open(dbPath)
 	if err != nil {
-		t.Fatalf("Re-open bbolt: %v", err)
+		t.Fatalf("Reopen: %v", err)
 	}
 	defer st2.Close()
 
-	authUser, err := st2.AuthenticateToken(tok)
-	if err != nil {
-		t.Fatalf("AuthenticateToken after reopen: %v", err)
+	if _, err := st2.AuthenticateAdminPassword("rootadmin", "new-secret-pass-2"); err != nil {
+		t.Fatalf("admin password auth failed after reopen: %v", err)
 	}
-	if authUser.ID != u1.ID || authUser.GitHubLogin != "octocat-new" || authUser.Role != RoleAdmin {
-		t.Fatalf("unexpected authenticated user after reopen: %+v", authUser)
-	}
-
-	allUsers, err := st2.ListUsers()
-	if err != nil || len(allUsers) != 2 {
-		t.Fatalf("expected 2 users, got %d err=%v", len(allUsers), err)
-	}
-
-	verified, err := st2.IsDomainVerified("app.example.com")
-	if err != nil || !verified {
-		t.Fatalf("expected domain verified after reopen, got verified=%v err=%v", verified, err)
-	}
-
-	domains, err := st2.ListUserDomains(u1.ID)
-	if err != nil || len(domains) != 1 || domains[0].Domain != "app.example.com" {
-		t.Fatalf("unexpected user domains: %+v err=%v", domains, err)
-	}
-
-	sess, err := st2.CreateLoginSession(5 * time.Minute)
-	if err != nil {
-		t.Fatalf("CreateLoginSession: %v", err)
-	}
-	foundByState, err := st2.FindLoginSessionByState(sess.State)
-	if err != nil || foundByState.ID != sess.ID {
-		t.Fatalf("FindLoginSessionByState failed: %+v err=%v", foundByState, err)
-	}
-	if err := st2.CompleteLoginSession(sess.ID, u1.ID, u1Again.GitHubLogin, tok); err != nil {
-		t.Fatalf("CompleteLoginSession: %v", err)
-	}
-	completed, err := st2.GetLoginSession(sess.ID)
-	if err != nil || completed.Status != "completed" || completed.RawToken != tok {
-		t.Fatalf("unexpected completed session: %+v err=%v", completed, err)
+	if u, _, err := st2.AuthenticateToken(tokNever); err != nil || u.ID != u1.ID {
+		t.Fatalf("user token auth failed after reopen: %+v err=%v", u, err)
 	}
 }

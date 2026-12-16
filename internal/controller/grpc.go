@@ -322,7 +322,14 @@ func (g *grpcService) AuthorizeTunnel(ctx context.Context, req *controlv1.Author
 		}, nil
 	}
 
-	user, err := g.ctrl.store.AuthenticateToken(rawToken)
+	user, _, err := g.ctrl.store.AuthenticateToken(rawToken)
+	if errors.Is(err, store.ErrTokenExpired) {
+		return &controlv1.AuthorizeTunnelResponse{
+			Allowed:      false,
+			HttpStatus:   http.StatusUnauthorized,
+			ErrorMessage: "token expired",
+		}, nil
+	}
 	if errors.Is(err, store.ErrUserDisabled) {
 		return &controlv1.AuthorizeTunnelResponse{
 			Allowed:      false,
@@ -400,7 +407,7 @@ func (g *grpcService) AuthorizeTunnel(ctx context.Context, req *controlv1.Author
 		HttpStatus:  http.StatusOK,
 		UserId:      user.ID,
 		GithubLogin: user.GitHubLogin,
-		Role:        user.Role,
+		Role:        "user",
 		Domains:     domains,
 	}, nil
 }

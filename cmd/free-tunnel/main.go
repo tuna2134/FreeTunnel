@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -36,7 +37,7 @@ func newRootCmd() *cobra.Command {
 	rootCmd := &cobra.Command{
 		Use:           "free-tunnel",
 		Version:       version,
-		Short:         "FreeTunnel User CLI — manage your own HTTP(S) tunnels and domains via TunnelFile",
+		Short:         "FreeTunnel User CLI — manage your own HTTP(S) tunnels, domains, and API tokens",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
@@ -47,6 +48,7 @@ func newRootCmd() *cobra.Command {
 		newUpCmd(&serverURL),
 		newTunnelsCmd(&serverURL),
 		newDomainsCmd(&serverURL),
+		newTokensCmd(&serverURL),
 		newLoginCmd(&serverURL),
 		newLogoutCmd(&serverURL),
 		newWhoAmICmd(&serverURL),
@@ -65,6 +67,30 @@ func resolveClient(serverOverride string) (*client.Client, *client.Config, error
 	}
 	cl := client.New(cfg.ServerURL, cfg.Token)
 	return cl, cfg, nil
+}
+
+// parseHumanDuration parses Go durations ("24h", "30m") plus day suffix ("7d", "30d") and "never".
+func parseHumanDuration(raw string) (time.Duration, bool, error) {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	if s == "" {
+		return 0, false, nil // use server default
+	}
+	if s == "never" || s == "none" || s == "0" {
+		return 0, true, nil // explicit no expiration
+	}
+	if strings.HasSuffix(s, "d") {
+		daysStr := strings.TrimSuffix(s, "d")
+		days, err := strconv.ParseFloat(daysStr, 64)
+		if err != nil || days <= 0 {
+			return 0, false, fmt.Errorf("invalid duration %q (examples: 24h, 7d, 30d, never)", raw)
+		}
+		return time.Duration(days * float64(24*time.Hour)), false, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d <= 0 {
+		return 0, false, fmt.Errorf("invalid duration %q (examples: 24h, 7d, 30d, never)", raw)
+	}
+	return d, false, nil
 }
 
 func newUpCmd(serverURL *string) *cobra.Command {
@@ -221,6 +247,116 @@ func printCNAMEInstructions(items []api.DomainVerificationStatus) {
 	fmt.Println()
 }
 
+func newTokensCmd(serverURL *string) *cobra.Command {
+	tokensCmd := &cobra.Command{
+		Use:   "tokens",
+		Short: "Create, list, and revoke your own FreeTunnel API tokens",
+	}
+
+	var (
+		createLabel string
+		createTTL   string
+	)
+	createCmd := &cobra.Command{
+		Use:   "create",
+		Short: "Issue an additional API token for your account with optional expiration",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cl, _, err := resolveClient(*serverURL)
+			if err != nil {
+				return err
+			}
+			ttl, noExpiry, err := parseHumanDuration(createTTL)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			rawToken, info, err := cl.CreateToken(ctx, createLabel, ttl, noExpiry)
+			if err != nil {
+				return err
+			}
+			fmt.Printf("Created token %s (label=%s)\n", info.ID, info.Label)
+			if info.ExpiresAt != nil {
+				fmt.Printf("Expires at: %s\n", info.ExpiresAt.Format(time.RFC3339))
+			} else {
+				fmt.Println("Expires at: never")
+			}
+			fmt.Printf("\nToken (save now — it will not be shown again):\n  %s\n", rawToken)
+			return nil
+		},
+	}
+	createCmd.Flags().StringVar(&createLabel, "label", "cli-token", "Human-readable label for this token (e.g. laptop, ci-deploy)")
+	createCmd.Flags().StringVar(&createTTL, "ttl", "", "Token lifetime (e.g. 24h, 7d, 30d, never; empty uses server default)")
+
+	tokensCmd.AddCommand(
+		&cobra.Command{
+			Use:   "list",
+			Short: "List all API tokens issued for your account",
+			RunE: func(cmd *cobra.Command, args []string) error {
+				cl, _, err := resolveClient(*serverURL)
+				if err != nil {
+					return err
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				list, err := cl.ListTokens(ctx)
+				if err != nil {
+					return err
+				}
+				if len(list) == 0 {
+					fmt.Println("No API tokens found.")
+					return nil
+				}
+				tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+				_, _ = fmt.Fprintln(tw, "ID\tLABEL\tHINT\tSTATUS\tEXPIRES AT\tLAST USED")
+				for _, t := range list {
+					idCol := t.ID
+					if t.Current {
+						idCol += " *"
+					}
+					status := "active"
+					if t.Expired {
+						status = "expired"
+					}
+					exp := "never"
+					if t.ExpiresAt != nil {
+						exp = t.ExpiresAt.Format(time.RFC3339)
+					}
+					lastUsed := "-"
+					if !t.LastUsedAt.IsZero() {
+						lastUsed = t.LastUsedAt.Format(time.RFC3339)
+					}
+					_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
+						idCol, t.Label, t.TokenHint, status, exp, lastUsed)
+				}
+				_ = tw.Flush()
+				return nil
+			},
+		},
+		createCmd,
+		&cobra.Command{
+			Use:   "revoke <token-id>",
+			Short: "Revoke one of your API tokens by ID",
+			Args:  cobra.ExactArgs(1),
+			RunE: func(cmd *cobra.Command, args []string) error {
+				cl, _, err := resolveClient(*serverURL)
+				if err != nil {
+					return err
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				if err := cl.RevokeTokenByID(ctx, args[0]); err != nil {
+					return err
+				}
+				fmt.Printf("Revoked token %s.\n", args[0])
+				return nil
+			},
+		},
+	)
+
+	return tokensCmd
+}
+
 func newTunnelsCmd(serverURL *string) *cobra.Command {
 	tunnelsCmd := &cobra.Command{
 		Use:   "tunnels",
@@ -282,12 +418,14 @@ func newTunnelsCmd(serverURL *string) *cobra.Command {
 func newLoginCmd(serverURL *string) *cobra.Command {
 	var (
 		githubToken string
+		apiToken    string
+		ttlFlag     string
 		noBrowser   bool
 	)
 
 	cmd := &cobra.Command{
 		Use:   "login",
-		Short: "Authenticate and link your GitHub account with FreeTunnel",
+		Short: "Authenticate and link your GitHub account with FreeTunnel (or configure an issued API token)",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cl, cfg, err := resolveClient(*serverURL)
 			if err != nil {
@@ -297,10 +435,32 @@ func newLoginCmd(serverURL *string) *cobra.Command {
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 
+			if strings.TrimSpace(apiToken) != "" {
+				cl.Token = strings.TrimSpace(apiToken)
+				user, tok, err := cl.WhoAmIDetail(ctx)
+				if err != nil {
+					return fmt.Errorf("verify API token: %w", err)
+				}
+				cfg.ServerURL = cl.ServerURL
+				cfg.Token = cl.Token
+				cfg.UserID = user.ID
+				cfg.GitHubID = user.GitHubID
+				cfg.GitHubLogin = user.GitHubLogin
+				if err := client.SaveConfig(cfg); err != nil {
+					return err
+				}
+				fmt.Printf("Configured API token %s for GitHub user @%s.\n", tok.ID, user.GitHubLogin)
+				return nil
+			}
+
 			var res *client.AuthResult
 			if strings.TrimSpace(githubToken) != "" {
+				ttl, noExpiry, err := parseHumanDuration(ttlFlag)
+				if err != nil {
+					return err
+				}
 				fmt.Printf("Linking GitHub account via token against %s...\n", cl.ServerURL)
-				res, err = cl.LoginWithGitHubToken(ctx, githubToken, "cli-github-token")
+				res, err = cl.LoginWithGitHubToken(ctx, githubToken, "cli-github-token", ttl, noExpiry)
 				if err != nil {
 					return err
 				}
@@ -326,18 +486,23 @@ func newLoginCmd(serverURL *string) *cobra.Command {
 				cfg.UserID = res.User.ID
 				cfg.GitHubID = res.User.GitHubID
 				cfg.GitHubLogin = res.User.GitHubLogin
-				cfg.Role = res.User.Role
 			}
 			if err := client.SaveConfig(cfg); err != nil {
 				return err
 			}
 
-			fmt.Printf("Logged in as GitHub user @%s (id=%d, role=%s).\n", cfg.GitHubLogin, cfg.GitHubID, cfg.Role)
+			expStr := "never"
+			if res.ExpiresAt != nil {
+				expStr = res.ExpiresAt.Format(time.RFC3339)
+			}
+			fmt.Printf("Logged in as GitHub user @%s (id=%d, token_expires=%s).\n", cfg.GitHubLogin, cfg.GitHubID, expStr)
 			return nil
 		},
 	}
 
 	cmd.Flags().StringVar(&githubToken, "github-token", "", "Link GitHub account directly using a GitHub Personal Access Token instead of browser OAuth")
+	cmd.Flags().StringVar(&apiToken, "token", "", "Authenticate directly using a previously issued FreeTunnel API token (ft_...)")
+	cmd.Flags().StringVar(&ttlFlag, "ttl", "", "Requested token lifetime when logging in with --github-token (e.g. 24h, 7d, 30d, never)")
 	cmd.Flags().BoolVar(&noBrowser, "no-browser", false, "Do not attempt to open the system browser automatically")
 
 	return cmd
@@ -361,7 +526,6 @@ func newLogoutCmd(serverURL *string) *cobra.Command {
 			cfg.UserID = ""
 			cfg.GitHubID = 0
 			cfg.GitHubLogin = ""
-			cfg.Role = ""
 			if err := client.SaveConfig(cfg); err != nil {
 				return err
 			}
@@ -374,7 +538,7 @@ func newLogoutCmd(serverURL *string) *cobra.Command {
 func newWhoAmICmd(serverURL *string) *cobra.Command {
 	return &cobra.Command{
 		Use:   "whoami",
-		Short: "Show your linked GitHub account and role",
+		Short: "Show your linked GitHub account and current token info",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cl, _, err := resolveClient(*serverURL)
 			if err != nil {
@@ -382,16 +546,22 @@ func newWhoAmICmd(serverURL *string) *cobra.Command {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			user, err := cl.WhoAmI(ctx)
+			user, tok, err := cl.WhoAmIDetail(ctx)
 			if err != nil {
 				return err
 			}
 			fmt.Printf("Controller: %s\n", cl.ServerURL)
 			fmt.Printf("User ID:    %s\n", user.ID)
 			fmt.Printf("GitHub:     @%s (ID: %d)\n", user.GitHubLogin, user.GitHubID)
-			fmt.Printf("Role:       %s\n", user.Role)
 			if user.Email != "" {
 				fmt.Printf("Email:      %s\n", user.Email)
+			}
+			if tok != nil {
+				exp := "never"
+				if tok.ExpiresAt != nil {
+					exp = tok.ExpiresAt.Format(time.RFC3339)
+				}
+				fmt.Printf("Token:      %s (label=%s, expires=%s)\n", tok.ID, tok.Label, exp)
 			}
 			return nil
 		},

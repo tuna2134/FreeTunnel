@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
@@ -38,7 +37,11 @@ func newRootCmd() *cobra.Command {
 		controlBaseURL     string
 		tunnelServerURL    string
 		verifyBaseDomain   string
-		adminGitHubUsers   string
+		adminKey           string
+		adminUsername      string
+		adminPassword      string
+		defaultTokenTTLStr string
+		adminSessionTTLStr string
 		internalToken      string
 		githubClientID     string
 		githubClientSecret string
@@ -47,7 +50,7 @@ func newRootCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:           "free-tunnel-controller",
 		Version:       version,
-		Short:         "FreeTunnel Controller (Control Plane) — bbolt persistence, GitHub auth, RBAC, CNAME verifier, HTTP API, and gRPC server",
+		Short:         "FreeTunnel Controller (Control Plane) — bbolt persistence, independent admin auth, GitHub user auth, CNAME verifier, HTTP API, and gRPC server",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -57,8 +60,20 @@ func newRootCmd() *cobra.Command {
 			if githubClientSecret == "" {
 				githubClientSecret = os.Getenv("GITHUB_CLIENT_SECRET")
 			}
-			if adminGitHubUsers == "" {
-				adminGitHubUsers = os.Getenv("FREETUNNEL_ADMIN_GITHUB_USERS")
+			if adminKey == "" {
+				adminKey = os.Getenv("FREETUNNEL_ADMIN_KEY")
+			}
+			if adminUsername == "" {
+				adminUsername = os.Getenv("FREETUNNEL_ADMIN_USERNAME")
+			}
+			if adminPassword == "" {
+				adminPassword = os.Getenv("FREETUNNEL_ADMIN_PASSWORD")
+			}
+			if defaultTokenTTLStr == "" {
+				defaultTokenTTLStr = os.Getenv("FREETUNNEL_DEFAULT_TOKEN_TTL")
+			}
+			if adminSessionTTLStr == "" {
+				adminSessionTTLStr = os.Getenv("FREETUNNEL_ADMIN_SESSION_TTL")
 			}
 			if internalToken == "" {
 				internalToken = os.Getenv("FREETUNNEL_INTERNAL_TOKEN")
@@ -77,11 +92,22 @@ func newRootCmd() *cobra.Command {
 				}
 			}
 
-			var admins []string
-			for _, u := range strings.Split(adminGitHubUsers, ",") {
-				if u = strings.TrimSpace(u); u != "" {
-					admins = append(admins, u)
+			defaultTokenTTL := controller.DefaultUserTokenTTL
+			if defaultTokenTTLStr != "" {
+				d, err := time.ParseDuration(defaultTokenTTLStr)
+				if err != nil || d <= 0 {
+					return fmt.Errorf("invalid default-token-ttl %q: %w", defaultTokenTTLStr, err)
 				}
+				defaultTokenTTL = d
+			}
+
+			adminSessionTTL := controller.DefaultAdminTokenTTL
+			if adminSessionTTLStr != "" {
+				d, err := time.ParseDuration(adminSessionTTLStr)
+				if err != nil || d <= 0 {
+					return fmt.Errorf("invalid admin-session-ttl %q: %w", adminSessionTTLStr, err)
+				}
+				adminSessionTTL = d
 			}
 
 			st, err := store.Open(dbPath)
@@ -90,15 +116,28 @@ func newRootCmd() *cobra.Command {
 			}
 			defer st.Close()
 
+			logger := log.New(os.Stdout, "[controller] ", log.LstdFlags)
+
+			if adminPassword != "" {
+				if adminUsername == "" {
+					adminUsername = "admin"
+				}
+				if _, err := st.UpsertAdmin(adminUsername, adminPassword); err != nil {
+					return fmt.Errorf("bootstrap admin account %q: %w", adminUsername, err)
+				}
+				logger.Printf("bootstrapped independent admin account: username=%s", adminUsername)
+			}
+
 			ghClient := auth.NewGitHubClient(githubClientID, githubClientSecret)
 			verifier := dns.NewVerifier(dns.NewNetResolver())
-			logger := log.New(os.Stdout, "[controller] ", log.LstdFlags)
 
 			ctrl := controller.New(controller.Config{
 				ControlBaseURL:   controlBaseURL,
 				TunnelServerURL:  tunnelServerURL,
 				VerifyBaseDomain: verifyBaseDomain,
-				AdminGitHubUsers: admins,
+				AdminKey:         adminKey,
+				DefaultTokenTTL:  defaultTokenTTL,
+				AdminSessionTTL:  adminSessionTTL,
 				InternalToken:    internalToken,
 				Logger:           logger,
 			}, st, ghClient, verifier)
@@ -123,8 +162,8 @@ func newRootCmd() *cobra.Command {
 				}
 			}()
 			go func() {
-				logger.Printf("HTTP Control API listening on %s (bbolt=%s, verify_base=%s, admins=%v)",
-					httpAddr, dbPath, verifyBaseDomain, admins)
+				logger.Printf("HTTP Control API listening on %s (bbolt=%s, verify_base=%s, default_token_ttl=%s, admin_key_enabled=%v)",
+					httpAddr, dbPath, verifyBaseDomain, defaultTokenTTL, adminKey != "")
 				if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 					errCh <- fmt.Errorf("HTTP control server: %w", err)
 				}
@@ -154,7 +193,11 @@ func newRootCmd() *cobra.Command {
 	cmd.Flags().StringVar(&controlBaseURL, "control-url", "", "External HTTP Control API URL for GitHub OAuth callbacks")
 	cmd.Flags().StringVar(&tunnelServerURL, "tunnel-server-url", "", "Default external Tunnel Server URL advertised to clients")
 	cmd.Flags().StringVar(&verifyBaseDomain, "verify-domain", "", "Base domain used for CNAME verification targets (default: freetunnel.local)")
-	cmd.Flags().StringVar(&adminGitHubUsers, "admin-github-users", "", "Comma-separated GitHub usernames granted admin role")
+	cmd.Flags().StringVar(&adminKey, "admin-key", "", "Static master administrator API key (or FREETUNNEL_ADMIN_KEY)")
+	cmd.Flags().StringVar(&adminUsername, "admin-username", "", "Bootstrap administrator username (default: admin when --admin-password is set)")
+	cmd.Flags().StringVar(&adminPassword, "admin-password", "", "Bootstrap administrator password hashed with bcrypt into bbolt (or FREETUNNEL_ADMIN_PASSWORD)")
+	cmd.Flags().StringVar(&defaultTokenTTLStr, "default-token-ttl", "", "Default lifetime for user API tokens (default: 720h / 30 days, or FREETUNNEL_DEFAULT_TOKEN_TTL)")
+	cmd.Flags().StringVar(&adminSessionTTLStr, "admin-session-ttl", "", "Default lifetime for admin login session tokens (default: 24h, or FREETUNNEL_ADMIN_SESSION_TTL)")
 	cmd.Flags().StringVar(&internalToken, "internal-token", "", "Shared secret required from Tunnel Server gRPC clients")
 	cmd.Flags().StringVar(&githubClientID, "github-client-id", "", "GitHub OAuth App Client ID (or GITHUB_CLIENT_ID)")
 	cmd.Flags().StringVar(&githubClientSecret, "github-client-secret", "", "GitHub OAuth App Client Secret (or GITHUB_CLIENT_SECRET)")

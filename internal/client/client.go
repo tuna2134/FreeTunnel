@@ -19,6 +19,7 @@ import (
 	"github.com/hashicorp/yamux"
 
 	"github.com/tuna2134/FreeTunnel/internal/api"
+	"github.com/tuna2134/FreeTunnel/internal/controller"
 	"github.com/tuna2134/FreeTunnel/internal/store"
 	"github.com/tuna2134/FreeTunnel/internal/tunnel"
 	"github.com/tuna2134/FreeTunnel/internal/tunnelfile"
@@ -30,12 +31,14 @@ type Client struct {
 	// ServerURL is the Controller HTTP API base URL (e.g. http://127.0.0.1:4040).
 	ServerURL string
 	// TunnelServerURL optionally overrides the Tunnel Server URL used for yamux connections.
-	// When empty, it is auto-discovered from the Controller (/api/v1/info or /api/v1/domains/verify).
 	TunnelServerURL string
-	Token           string
-	HTTPClient      *http.Client
-	TLSConfig       *tls.Config
-	Logf            func(format string, args ...any)
+	// Token is a bearer token (ft_... for regular users, or fta_... for admin password sessions).
+	Token string
+	// AdminKey is an optional static administrator key sent via X-Admin-Key header.
+	AdminKey   string
+	HTTPClient *http.Client
+	TLSConfig  *tls.Config
+	Logf       func(format string, args ...any)
 }
 
 // New creates a new FreeTunnel Client targeting the Controller at serverURL.
@@ -47,6 +50,13 @@ func New(serverURL, token string) *Client {
 	}
 }
 
+// NewAdmin creates a Client configured with either a static AdminKey or an Admin session token.
+func NewAdmin(serverURL, adminKey, adminToken string) *Client {
+	cl := New(serverURL, adminToken)
+	cl.AdminKey = strings.TrimSpace(adminKey)
+	return cl
+}
+
 // LoginSessionStart represents the response of POST /api/v1/auth/login.
 type LoginSessionStart struct {
 	SessionID string    `json:"session_id"`
@@ -54,16 +64,27 @@ type LoginSessionStart struct {
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
-// AuthResult holds the issued API token and linked GitHub user.
+// AuthResult holds the issued user API token and linked GitHub user.
 type AuthResult struct {
-	Token string      `json:"token"`
-	User  *store.User `json:"user"`
+	Token     string         `json:"token"`
+	TokenID   string         `json:"token_id,omitempty"`
+	ExpiresAt *time.Time     `json:"expires_at,omitempty"`
+	TokenInfo *api.TokenInfo `json:"token_info,omitempty"`
+	User      *store.User    `json:"user"`
+}
+
+// AdminAuthResult holds the issued administrator session token and principal info.
+type AdminAuthResult struct {
+	Token     string              `json:"token"`
+	ExpiresAt time.Time           `json:"expires_at"`
+	Admin     *api.AdminPrincipal `json:"admin"`
 }
 
 // ControllerInfo holds discovery metadata returned by GET /api/v1/info.
 type ControllerInfo struct {
-	TunnelServerURL  string `json:"tunnel_server_url"`
-	VerifyBaseDomain string `json:"verify_base_domain"`
+	TunnelServerURL        string `json:"tunnel_server_url"`
+	VerifyBaseDomain       string `json:"verify_base_domain"`
+	DefaultTokenTTLSeconds int64  `json:"default_token_ttl_seconds"`
 }
 
 // VerifyResponse mirrors POST /api/v1/domains/verify response.
@@ -95,6 +116,10 @@ func (c *Client) Info(ctx context.Context) (*ControllerInfo, error) {
 	return &resp, nil
 }
 
+// =============================================================================
+// Regular User Auth & Multi-Token Management
+// =============================================================================
+
 // StartGitHubOAuth initiates a server-side CLI OAuth session.
 func (c *Client) StartGitHubOAuth(ctx context.Context) (*LoginSessionStart, error) {
 	var resp LoginSessionStart
@@ -114,16 +139,23 @@ func (c *Client) PollGitHubOAuth(ctx context.Context, sessionID string, interval
 
 	for {
 		var poll struct {
-			Status string      `json:"status"`
-			Token  string      `json:"token"`
-			User   *store.User `json:"user"`
+			Status    string      `json:"status"`
+			Token     string      `json:"token"`
+			TokenID   string      `json:"token_id"`
+			ExpiresAt *time.Time  `json:"expires_at"`
+			User      *store.User `json:"user"`
 		}
 		err := c.doJSON(ctx, http.MethodGet, "/api/v1/auth/login/"+url.PathEscape(sessionID), nil, &poll, false)
 		if err != nil {
 			return nil, err
 		}
 		if poll.Status == "completed" {
-			return &AuthResult{Token: poll.Token, User: poll.User}, nil
+			return &AuthResult{
+				Token:     poll.Token,
+				TokenID:   poll.TokenID,
+				ExpiresAt: poll.ExpiresAt,
+				User:      poll.User,
+			}, nil
 		}
 
 		select {
@@ -134,34 +166,85 @@ func (c *Client) PollGitHubOAuth(ctx context.Context, sessionID string, interval
 	}
 }
 
-// LoginWithGitHubToken authenticates via a GitHub Personal Access Token.
-func (c *Client) LoginWithGitHubToken(ctx context.Context, githubToken, label string) (*AuthResult, error) {
+// LoginWithGitHubToken authenticates via a GitHub Personal Access Token with optional token TTL.
+func (c *Client) LoginWithGitHubToken(ctx context.Context, githubToken, label string, ttl time.Duration, noExpiry bool) (*AuthResult, error) {
 	var resp AuthResult
-	err := c.doJSON(ctx, http.MethodPost, "/api/v1/auth/github-token", map[string]string{
+	payload := map[string]any{
 		"github_token": githubToken,
 		"label":        label,
-	}, &resp, false)
-	if err != nil {
+		"no_expiry":    noExpiry,
+	}
+	if ttl > 0 {
+		payload["ttl_seconds"] = int64(ttl.Seconds())
+	}
+	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/auth/github-token", payload, &resp, false); err != nil {
 		return nil, err
 	}
 	return &resp, nil
 }
 
-// WhoAmI fetches the authenticated user profile from the Controller.
+// WhoAmI fetches the authenticated GitHub user profile from the Controller.
 func (c *Client) WhoAmI(ctx context.Context) (*store.User, error) {
-	var resp struct {
-		User *store.User `json:"user"`
-	}
-	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/auth/me", nil, &resp, true); err != nil {
-		return nil, err
-	}
-	return resp.User, nil
+	u, _, err := c.WhoAmIDetail(ctx)
+	return u, err
 }
 
-// Logout revokes the current token on the Controller.
+// WhoAmIDetail fetches both the authenticated GitHub user and current token metadata.
+func (c *Client) WhoAmIDetail(ctx context.Context) (*store.User, *api.TokenInfo, error) {
+	var resp struct {
+		User  *store.User    `json:"user"`
+		Token *api.TokenInfo `json:"token"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/auth/me", nil, &resp, true); err != nil {
+		return nil, nil, err
+	}
+	return resp.User, resp.Token, nil
+}
+
+// Logout revokes the current user token on the Controller.
 func (c *Client) Logout(ctx context.Context) error {
 	return c.doJSON(ctx, http.MethodPost, "/api/v1/auth/logout", nil, nil, true)
 }
+
+// ListTokens lists all API tokens belonging to the authenticated user.
+func (c *Client) ListTokens(ctx context.Context) ([]api.TokenInfo, error) {
+	var resp struct {
+		Tokens []api.TokenInfo `json:"tokens"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/tokens", nil, &resp, true); err != nil {
+		return nil, err
+	}
+	return resp.Tokens, nil
+}
+
+// CreateToken issues an additional API token for the authenticated user.
+// Pass noExpiry=true for a non-expiring token, or ttl > 0 for an explicit TTL (ttl==0 uses server default).
+func (c *Client) CreateToken(ctx context.Context, label string, ttl time.Duration, noExpiry bool) (string, *api.TokenInfo, error) {
+	payload := map[string]any{
+		"label":     label,
+		"no_expiry": noExpiry,
+	}
+	if ttl > 0 {
+		payload["ttl_seconds"] = int64(ttl.Seconds())
+	}
+	var resp struct {
+		Token     string         `json:"token"`
+		TokenInfo *api.TokenInfo `json:"token_info"`
+	}
+	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/tokens", payload, &resp, true); err != nil {
+		return "", nil, err
+	}
+	return resp.Token, resp.TokenInfo, nil
+}
+
+// RevokeTokenByID revokes one of the authenticated user's tokens by ID.
+func (c *Client) RevokeTokenByID(ctx context.Context, tokenID string) error {
+	return c.doJSON(ctx, http.MethodDelete, "/api/v1/tokens/"+url.PathEscape(tokenID), nil, nil, true)
+}
+
+// =============================================================================
+// User Domains & Tunnels
+// =============================================================================
 
 // ListDomains returns all verified domains owned by the authenticated user.
 func (c *Client) ListDomains(ctx context.Context) ([]store.DomainRecord, error) {
@@ -234,7 +317,81 @@ func (c *Client) DisconnectMyTunnel(ctx context.Context, tunnelID string) error 
 	return c.doJSON(ctx, http.MethodDelete, "/api/v1/tunnels/"+url.PathEscape(tunnelID), nil, nil, true)
 }
 
-// AdminListUsers returns all registered users (requires admin role).
+// =============================================================================
+// Independent Admin Auth & Cluster Management
+// =============================================================================
+
+// AdminLogin authenticates an independent admin using username + password and returns a session token.
+func (c *Client) AdminLogin(ctx context.Context, username, password string, ttl time.Duration) (*AdminAuthResult, error) {
+	payload := map[string]any{
+		"username": username,
+		"password": password,
+	}
+	if ttl > 0 {
+		payload["ttl_seconds"] = int64(ttl.Seconds())
+	}
+	var resp AdminAuthResult
+	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/admin/auth/login", payload, &resp, false); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// AdminLogout revokes the current admin password session token.
+func (c *Client) AdminLogout(ctx context.Context) error {
+	return c.doJSON(ctx, http.MethodPost, "/api/v1/admin/auth/logout", nil, nil, true)
+}
+
+// AdminWhoAmI verifies administrator credentials and returns the active AdminPrincipal.
+func (c *Client) AdminWhoAmI(ctx context.Context) (*api.AdminPrincipal, error) {
+	var resp struct {
+		Admin *api.AdminPrincipal `json:"admin"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/admin/auth/me", nil, &resp, true); err != nil {
+		return nil, err
+	}
+	return resp.Admin, nil
+}
+
+// AdminListAdmins lists all independent administrator accounts.
+func (c *Client) AdminListAdmins(ctx context.Context) ([]store.Admin, error) {
+	var resp struct {
+		Admins []store.Admin `json:"admins"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/admin/admins", nil, &resp, true); err != nil {
+		return nil, err
+	}
+	return resp.Admins, nil
+}
+
+// AdminCreateAdmin creates a new independent administrator account with username + password.
+func (c *Client) AdminCreateAdmin(ctx context.Context, username, password string) (*store.Admin, error) {
+	var resp struct {
+		Admin *store.Admin `json:"admin"`
+	}
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/admin/admins", map[string]string{
+		"username": username,
+		"password": password,
+	}, &resp, true)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Admin, nil
+}
+
+// AdminUpdatePassword updates an administrator's password.
+func (c *Client) AdminUpdatePassword(ctx context.Context, username, password string) error {
+	return c.doJSON(ctx, http.MethodPut, "/api/v1/admin/admins/"+url.PathEscape(username)+"/password", map[string]string{
+		"password": password,
+	}, nil, true)
+}
+
+// AdminDeleteAdmin removes an administrator account.
+func (c *Client) AdminDeleteAdmin(ctx context.Context, username string) error {
+	return c.doJSON(ctx, http.MethodDelete, "/api/v1/admin/admins/"+url.PathEscape(username), nil, nil, true)
+}
+
+// AdminListUsers returns all registered GitHub users.
 func (c *Client) AdminListUsers(ctx context.Context) ([]store.User, error) {
 	var resp struct {
 		Users []store.User `json:"users"`
@@ -245,21 +402,7 @@ func (c *Client) AdminListUsers(ctx context.Context) ([]store.User, error) {
 	return resp.Users, nil
 }
 
-// AdminSetUserRole sets a user's role to "admin" or "user" (requires admin role).
-func (c *Client) AdminSetUserRole(ctx context.Context, userID, role string) (*store.User, error) {
-	var resp struct {
-		User *store.User `json:"user"`
-	}
-	err := c.doJSON(ctx, http.MethodPut, "/api/v1/admin/users/"+url.PathEscape(userID)+"/role", map[string]string{
-		"role": role,
-	}, &resp, true)
-	if err != nil {
-		return nil, err
-	}
-	return resp.User, nil
-}
-
-// AdminSetUserDisabled enables or disables a user account (requires admin role).
+// AdminSetUserDisabled enables or disables a GitHub user account.
 func (c *Client) AdminSetUserDisabled(ctx context.Context, userID string, disabled bool) (*store.User, error) {
 	var resp struct {
 		User *store.User `json:"user"`
@@ -273,7 +416,7 @@ func (c *Client) AdminSetUserDisabled(ctx context.Context, userID string, disabl
 	return resp.User, nil
 }
 
-// AdminListDomains returns all verified domains across all users (requires admin role).
+// AdminListDomains returns all verified domains across all users.
 func (c *Client) AdminListDomains(ctx context.Context) ([]store.DomainRecord, error) {
 	var resp struct {
 		Domains []store.DomainRecord `json:"domains"`
@@ -284,12 +427,12 @@ func (c *Client) AdminListDomains(ctx context.Context) ([]store.DomainRecord, er
 	return resp.Domains, nil
 }
 
-// AdminDeleteDomain force-removes any domain regardless of owner (requires admin role).
+// AdminDeleteDomain force-removes any domain regardless of owner.
 func (c *Client) AdminDeleteDomain(ctx context.Context, domain string) error {
 	return c.doJSON(ctx, http.MethodDelete, "/api/v1/admin/domains/"+url.PathEscape(domain), nil, nil, true)
 }
 
-// AdminListTunnels returns all active tunnels across all users (requires admin role).
+// AdminListTunnels returns all active tunnels across all users.
 func (c *Client) AdminListTunnels(ctx context.Context) ([]api.TunnelInfo, error) {
 	var resp struct {
 		Tunnels []api.TunnelInfo `json:"tunnels"`
@@ -300,7 +443,7 @@ func (c *Client) AdminListTunnels(ctx context.Context) ([]api.TunnelInfo, error)
 	return resp.Tunnels, nil
 }
 
-// AdminDisconnectTunnel forcibly disconnects any active tunnel (requires admin role).
+// AdminDisconnectTunnel forcibly disconnects any active tunnel.
 func (c *Client) AdminDisconnectTunnel(ctx context.Context, tunnelID string) error {
 	return c.doJSON(ctx, http.MethodDelete, "/api/v1/admin/tunnels/"+url.PathEscape(tunnelID), nil, nil, true)
 }
@@ -315,6 +458,10 @@ func (c *Client) AdminListNodes(ctx context.Context) ([]api.NodeInfo, error) {
 	}
 	return resp.Nodes, nil
 }
+
+// =============================================================================
+// Tunnel Data Plane Connection
+// =============================================================================
 
 // ConnectAndServe resolves the Tunnel Server URL, opens a multiplexed yamux tunnel for all domains in tf,
 // and forwards incoming streams to their configured local targets until ctx is cancelled or the tunnel drops.
@@ -578,10 +725,13 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, r
 		req.Header.Set("Content-Type", "application/json")
 	}
 	if withAuth {
-		if c.Token == "" {
-			return errors.New("not authenticated: run `free-tunnel login` first")
+		if c.AdminKey != "" {
+			req.Header.Set(controller.HeaderAdminKey, c.AdminKey)
+		} else if c.Token != "" {
+			req.Header.Set("Authorization", "Bearer "+c.Token)
+		} else {
+			return errors.New("not authenticated: run `login` first (or pass --admin-key for admin commands)")
 		}
-		req.Header.Set("Authorization", "Bearer "+c.Token)
 	}
 
 	resp, err := c.httpClient().Do(req)

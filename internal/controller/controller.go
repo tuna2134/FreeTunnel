@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +20,12 @@ import (
 	"github.com/tuna2134/FreeTunnel/internal/tunnelfile"
 )
 
+const (
+	DefaultUserTokenTTL  = 30 * 24 * time.Hour // 30 days
+	DefaultAdminTokenTTL = 24 * time.Hour      // 24 hours
+	HeaderAdminKey       = "X-Admin-Key"
+)
+
 // Config configures the FreeTunnel Controller (Control Plane).
 type Config struct {
 	// ControlBaseURL is the externally reachable base URL of the Controller HTTP API (for GitHub OAuth callbacks).
@@ -28,30 +35,40 @@ type Config struct {
 	TunnelServerURL string
 	// VerifyBaseDomain is the base domain used in CNAME verification targets (<token>.verify.<VerifyBaseDomain>).
 	VerifyBaseDomain string
-	// AdminGitHubUsers is the list of GitHub usernames automatically granted the "admin" role.
-	AdminGitHubUsers []string
+	// AdminKey is an optional static master administrator API key (independent of GitHub).
+	AdminKey string
+	// DefaultTokenTTL is the default expiration for user API tokens issued on login or token creation (default 30d).
+	DefaultTokenTTL time.Duration
+	// AdminSessionTTL is the expiration for admin login session tokens (default 24h).
+	AdminSessionTTL time.Duration
 	// InternalToken is an optional shared secret required from Tunnel Servers connecting over gRPC.
 	InternalToken string
 	Logger        *log.Logger
 }
 
 // Controller is the FreeTunnel Control Plane.
-// It owns bbolt persistence, GitHub auth, RBAC, CNAME verification, the HTTP API, and the internal gRPC server.
+// It owns bbolt persistence, independent Admin auth, GitHub user auth, multi-token lifecycle,
+// CNAME verification, the HTTP API, and the internal gRPC server.
 type Controller struct {
-	cfg         Config
-	adminLogins map[string]struct{}
-	store       *store.Store
-	github      *auth.GitHubClient
-	verifier    *dns.Verifier
-	cluster     *ClusterState
-	logger      *log.Logger
-	mux         *http.ServeMux
+	cfg      Config
+	store    *store.Store
+	github   *auth.GitHubClient
+	verifier *dns.Verifier
+	cluster  *ClusterState
+	logger   *log.Logger
+	mux      *http.ServeMux
 }
 
 // New constructs a Controller instance.
 func New(cfg Config, st *store.Store, gh *auth.GitHubClient, verifier *dns.Verifier) *Controller {
 	if cfg.VerifyBaseDomain == "" {
 		cfg.VerifyBaseDomain = "freetunnel.local"
+	}
+	if cfg.DefaultTokenTTL <= 0 {
+		cfg.DefaultTokenTTL = DefaultUserTokenTTL
+	}
+	if cfg.AdminSessionTTL <= 0 {
+		cfg.AdminSessionTTL = DefaultAdminTokenTTL
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = log.Default()
@@ -60,23 +77,14 @@ func New(cfg Config, st *store.Store, gh *auth.GitHubClient, verifier *dns.Verif
 		verifier = dns.NewVerifier(nil)
 	}
 
-	adminLogins := make(map[string]struct{}, len(cfg.AdminGitHubUsers))
-	for _, login := range cfg.AdminGitHubUsers {
-		l := strings.ToLower(strings.TrimSpace(login))
-		if l != "" {
-			adminLogins[l] = struct{}{}
-		}
-	}
-
 	c := &Controller{
-		cfg:         cfg,
-		adminLogins: adminLogins,
-		store:       st,
-		github:      gh,
-		verifier:    verifier,
-		cluster:     newClusterState(),
-		logger:      cfg.Logger,
-		mux:         http.NewServeMux(),
+		cfg:      cfg,
+		store:    st,
+		github:   gh,
+		verifier: verifier,
+		cluster:  newClusterState(),
+		logger:   cfg.Logger,
+		mux:      http.NewServeMux(),
 	}
 	c.registerRoutes()
 	return c
@@ -92,11 +100,6 @@ func (c *Controller) Cluster() *ClusterState {
 	return c.cluster
 }
 
-func (c *Controller) isBootstrapAdmin(githubLogin string) bool {
-	_, ok := c.adminLogins[strings.ToLower(strings.TrimSpace(githubLogin))]
-	return ok
-}
-
 func (c *Controller) tunnelServerURL() string {
 	if u := strings.TrimRight(strings.TrimSpace(c.cfg.TunnelServerURL), "/"); u != "" {
 		return u
@@ -108,7 +111,7 @@ func (c *Controller) registerRoutes() {
 	c.mux.HandleFunc("/healthz", c.handleHealthz)
 	c.mux.HandleFunc("/api/v1/info", c.handleInfo)
 
-	// Authentication endpoints
+	// Regular GitHub User authentication endpoints
 	c.mux.HandleFunc("/api/v1/auth/login", c.handleAuthLoginStart)
 	c.mux.HandleFunc("/api/v1/auth/login/", c.handleAuthLoginPoll)
 	c.mux.HandleFunc("/api/v1/auth/github-token", c.handleAuthGitHubToken)
@@ -117,14 +120,21 @@ func (c *Controller) registerRoutes() {
 	c.mux.HandleFunc("/auth/github/start", c.handleGitHubOAuthStart)
 	c.mux.HandleFunc("/auth/github/callback", c.handleGitHubOAuthCallback)
 
-	// User-scoped endpoints (strictly limited to the authenticated user's own domains & tunnels)
+	// User-scoped endpoints (strictly limited to the authenticated GitHub user's own tokens, domains, and tunnels)
+	c.mux.HandleFunc("/api/v1/tokens", c.handleUserTokens)
+	c.mux.HandleFunc("/api/v1/tokens/", c.handleUserTokenItem)
 	c.mux.HandleFunc("/api/v1/domains", c.handleDomains)
 	c.mux.HandleFunc("/api/v1/domains/verify", c.handleDomainsVerify)
 	c.mux.HandleFunc("/api/v1/domains/", c.handleDomainItem)
 	c.mux.HandleFunc("/api/v1/tunnels", c.handleUserTunnels)
 	c.mux.HandleFunc("/api/v1/tunnels/", c.handleUserTunnelItem)
 
-	// Admin-only endpoints (strictly require role == "admin")
+	// Independent Admin authentication & management endpoints (never accepts GitHub user tokens)
+	c.mux.HandleFunc("/api/v1/admin/auth/login", c.handleAdminAuthLogin)
+	c.mux.HandleFunc("/api/v1/admin/auth/logout", c.handleAdminAuthLogout)
+	c.mux.HandleFunc("/api/v1/admin/auth/me", c.handleAdminAuthMe)
+	c.mux.HandleFunc("/api/v1/admin/admins", c.handleAdminAccounts)
+	c.mux.HandleFunc("/api/v1/admin/admins/", c.handleAdminAccountItem)
 	c.mux.HandleFunc("/api/v1/admin/users", c.handleAdminUsers)
 	c.mux.HandleFunc("/api/v1/admin/users/", c.handleAdminUserItem)
 	c.mux.HandleFunc("/api/v1/admin/domains", c.handleAdminDomains)
@@ -144,10 +154,15 @@ func (c *Controller) handleInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"tunnel_server_url":  c.tunnelServerURL(),
-		"verify_base_domain": c.cfg.VerifyBaseDomain,
+		"tunnel_server_url":         c.tunnelServerURL(),
+		"verify_base_domain":        c.cfg.VerifyBaseDomain,
+		"default_token_ttl_seconds": int64(c.cfg.DefaultTokenTTL.Seconds()),
 	})
 }
+
+// =============================================================================
+// Regular GitHub User Auth
+// =============================================================================
 
 func (c *Controller) handleAuthLoginStart(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -213,9 +228,11 @@ func (c *Controller) handleAuthLoginPoll(w http.ResponseWriter, r *http.Request)
 	_ = c.store.ConsumeLoginSession(sess.ID)
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status": "completed",
-		"token":  sess.RawToken,
-		"user":   user,
+		"status":     "completed",
+		"token":      sess.RawToken,
+		"token_id":   sess.TokenID,
+		"expires_at": sess.TokenExpiry,
+		"user":       user,
 	})
 }
 
@@ -284,10 +301,7 @@ func (c *Controller) handleGitHubOAuthCallback(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	user, err := c.store.UpsertGitHubUser(
-		ghUser.ID, ghUser.Login, ghUser.Name, ghUser.Email, ghUser.AvatarURL,
-		c.isBootstrapAdmin(ghUser.Login),
-	)
+	user, err := c.store.UpsertGitHubUser(ghUser.ID, ghUser.Login, ghUser.Name, ghUser.Email, ghUser.AvatarURL)
 	if err != nil {
 		http.Error(w, "failed to save user", http.StatusInternalServerError)
 		return
@@ -297,13 +311,13 @@ func (c *Controller) handleGitHubOAuthCallback(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	apiToken, err := c.store.CreateAPIToken(user.ID, "github-oauth")
+	apiToken, tokMeta, err := c.store.CreateAPIToken(user.ID, "github-oauth", c.cfg.DefaultTokenTTL)
 	if err != nil {
 		http.Error(w, "failed to issue API token", http.StatusInternalServerError)
 		return
 	}
 
-	if err := c.store.CompleteLoginSession(sess.ID, user.ID, user.GitHubLogin, apiToken); err != nil {
+	if err := c.store.CompleteLoginSession(sess.ID, user.ID, user.GitHubLogin, apiToken, tokMeta); err != nil {
 		http.Error(w, "failed to complete login session", http.StatusInternalServerError)
 		return
 	}
@@ -315,10 +329,10 @@ func (c *Controller) handleGitHubOAuthCallback(w http.ResponseWriter, r *http.Re
 <head><meta charset="utf-8"><title>FreeTunnel Login Complete</title></head>
 <body style="font-family: system-ui, sans-serif; max-width: 520px; margin: 4rem auto; text-align: center;">
   <h1>FreeTunnel</h1>
-  <p>GitHub account <strong>@%s</strong> (%s) is now linked.</p>
+  <p>GitHub account <strong>@%s</strong> is now linked.</p>
   <p>You can close this tab and return to your terminal.</p>
 </body>
-</html>`, html.EscapeString(user.GitHubLogin), html.EscapeString(user.Role))
+</html>`, html.EscapeString(user.GitHubLogin))
 }
 
 func (c *Controller) handleAuthGitHubToken(w http.ResponseWriter, r *http.Request) {
@@ -329,6 +343,8 @@ func (c *Controller) handleAuthGitHubToken(w http.ResponseWriter, r *http.Reques
 	var req struct {
 		GitHubToken string `json:"github_token"`
 		Label       string `json:"label"`
+		TTLSeconds  int64  `json:"ttl_seconds,omitempty"`
+		NoExpiry    bool   `json:"no_expiry,omitempty"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -345,10 +361,7 @@ func (c *Controller) handleAuthGitHubToken(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	user, err := c.store.UpsertGitHubUser(
-		ghUser.ID, ghUser.Login, ghUser.Name, ghUser.Email, ghUser.AvatarURL,
-		c.isBootstrapAdmin(ghUser.Login),
-	)
+	user, err := c.store.UpsertGitHubUser(ghUser.ID, ghUser.Login, ghUser.Name, ghUser.Email, ghUser.AvatarURL)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to save user")
 		return
@@ -362,15 +375,19 @@ func (c *Controller) handleAuthGitHubToken(w http.ResponseWriter, r *http.Reques
 	if label == "" {
 		label = "github-token"
 	}
-	apiToken, err := c.store.CreateAPIToken(user.ID, label)
+	ttl := c.resolveUserTokenTTL(req.TTLSeconds, req.NoExpiry)
+	apiToken, tokMeta, err := c.store.CreateAPIToken(user.ID, label, ttl)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to issue API token")
 		return
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"token": apiToken,
-		"user":  user,
+		"token":      apiToken,
+		"token_id":   tokMeta.ID,
+		"expires_at": tokMeta.ExpiresAt,
+		"token_info": toTokenInfo(*tokMeta, tokMeta.ID, time.Now().UTC()),
+		"user":       user,
 	})
 }
 
@@ -379,11 +396,14 @@ func (c *Controller) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	user, _, ok := c.authenticate(w, r)
+	user, tok, _, ok := c.authenticateUser(w, r)
 	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"user": user})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"user":  user,
+		"token": toTokenInfo(*tok, tok.ID, time.Now().UTC()),
+	})
 }
 
 func (c *Controller) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
@@ -391,7 +411,7 @@ func (c *Controller) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	_, rawToken, ok := c.authenticate(w, r)
+	_, _, rawToken, ok := c.authenticateUser(w, r)
 	if !ok {
 		return
 	}
@@ -402,12 +422,100 @@ func (c *Controller) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "logged_out"})
 }
 
+// =============================================================================
+// User Multi-Token Management (/api/v1/tokens)
+// =============================================================================
+
+func (c *Controller) handleUserTokens(w http.ResponseWriter, r *http.Request) {
+	user, currentTok, _, ok := c.authenticateUser(w, r)
+	if !ok {
+		return
+	}
+
+	switch r.Method {
+	case http.MethodGet:
+		list, err := c.store.ListUserTokens(user.ID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to list tokens")
+			return
+		}
+		now := time.Now().UTC()
+		out := make([]api.TokenInfo, 0, len(list))
+		for _, tok := range list {
+			out = append(out, toTokenInfo(tok, currentTok.ID, now))
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"tokens": out})
+
+	case http.MethodPost:
+		var req struct {
+			Label      string `json:"label"`
+			TTLSeconds int64  `json:"ttl_seconds,omitempty"`
+			NoExpiry   bool   `json:"no_expiry,omitempty"`
+		}
+		if err := decodeJSON(r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if req.TTLSeconds < 0 {
+			writeError(w, http.StatusBadRequest, "ttl_seconds cannot be negative")
+			return
+		}
+		ttl := c.resolveUserTokenTTL(req.TTLSeconds, req.NoExpiry)
+		rawToken, tokMeta, err := c.store.CreateAPIToken(user.ID, req.Label, ttl)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to create token")
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"token":      rawToken,
+			"token_info": toTokenInfo(*tokMeta, currentTok.ID, time.Now().UTC()),
+		})
+
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (c *Controller) handleUserTokenItem(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	user, _, _, ok := c.authenticateUser(w, r)
+	if !ok {
+		return
+	}
+	tokenID := strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/api/v1/tokens/"))
+	if tokenID == "" {
+		writeError(w, http.StatusBadRequest, "missing token id")
+		return
+	}
+	err := c.store.RevokeUserTokenByID(user.ID, tokenID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "token not found")
+		return
+	}
+	if errors.Is(err, store.ErrForbidden) {
+		writeError(w, http.StatusForbidden, "token belongs to another user")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to revoke token")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"revoked": tokenID})
+}
+
+// =============================================================================
+// User Domains & Tunnels
+// =============================================================================
+
 func (c *Controller) handleDomains(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	user, _, ok := c.authenticate(w, r)
+	user, _, _, ok := c.authenticateUser(w, r)
 	if !ok {
 		return
 	}
@@ -427,7 +535,7 @@ func (c *Controller) handleDomainsVerify(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	user, _, ok := c.authenticate(w, r)
+	user, _, _, ok := c.authenticateUser(w, r)
 	if !ok {
 		return
 	}
@@ -490,7 +598,7 @@ func (c *Controller) handleDomainItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	user, _, ok := c.authenticate(w, r)
+	user, _, _, ok := c.authenticateUser(w, r)
 	if !ok {
 		return
 	}
@@ -521,7 +629,7 @@ func (c *Controller) handleUserTunnels(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	user, _, ok := c.authenticate(w, r)
+	user, _, _, ok := c.authenticateUser(w, r)
 	if !ok {
 		return
 	}
@@ -535,7 +643,7 @@ func (c *Controller) handleUserTunnelItem(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	user, _, ok := c.authenticate(w, r)
+	user, _, _, ok := c.authenticateUser(w, r)
 	if !ok {
 		return
 	}
@@ -557,15 +665,178 @@ func (c *Controller) handleUserTunnelItem(w http.ResponseWriter, r *http.Request
 }
 
 // =============================================================================
-// Admin-only handlers (strictly require RoleAdmin)
+// Independent Admin Auth & Management (/api/v1/admin/*)
 // =============================================================================
+
+func (c *Controller) handleAdminAuthLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req struct {
+		Username   string `json:"username"`
+		Password   string `json:"password"`
+		TTLSeconds int64  `json:"ttl_seconds,omitempty"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	admin, err := c.store.AuthenticateAdminPassword(req.Username, req.Password)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "invalid admin username or password")
+		return
+	}
+
+	ttl := c.cfg.AdminSessionTTL
+	if req.TTLSeconds > 0 {
+		ttl = time.Duration(req.TTLSeconds) * time.Second
+	}
+	rawToken, tokMeta, err := c.store.CreateAdminToken(admin.Username, "admin-cli", ttl)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to issue admin session token")
+		return
+	}
+
+	exp := tokMeta.ExpiresAt
+	writeJSON(w, http.StatusOK, map[string]any{
+		"token":      rawToken,
+		"expires_at": exp,
+		"admin": api.AdminPrincipal{
+			Username:   admin.Username,
+			AuthMethod: "password_session",
+			ExpiresAt:  &exp,
+		},
+	})
+}
+
+func (c *Controller) handleAdminAuthLogout(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	principal, rawToken, ok := c.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	if principal.AuthMethod == "password_session" && rawToken != "" {
+		_ = c.store.RevokeAdminToken(rawToken)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "logged_out"})
+}
+
+func (c *Controller) handleAdminAuthMe(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	principal, _, ok := c.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"admin": principal})
+}
+
+func (c *Controller) handleAdminAccounts(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := c.requireAdmin(w, r); !ok {
+		return
+	}
+
+	switch r.Method {
+	case http.MethodGet:
+		admins, err := c.store.ListAdmins()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to list admins")
+			return
+		}
+		if admins == nil {
+			admins = []store.Admin{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"admins": admins})
+
+	case http.MethodPost:
+		var req struct {
+			Username string `json:"username"`
+			Password string `json:"password"`
+		}
+		if err := decodeJSON(r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		admin, err := c.store.CreateAdmin(req.Username, req.Password)
+		if errors.Is(err, store.ErrAlreadyExists) {
+			writeError(w, http.StatusConflict, "admin username already exists")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"admin": admin})
+
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (c *Controller) handleAdminAccountItem(w http.ResponseWriter, r *http.Request) {
+	principal, _, ok := c.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+
+	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/admin/admins/"), "/")
+	parts := strings.Split(rest, "/")
+
+	switch {
+	case r.Method == http.MethodPut && len(parts) == 2 && parts[1] == "password":
+		var req struct {
+			Password string `json:"password"`
+		}
+		if err := decodeJSON(r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		err := c.store.UpdateAdminPassword(parts[0], req.Password)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "admin not found")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"updated": parts[0]})
+
+	case r.Method == http.MethodDelete && len(parts) == 1 && parts[0] != "":
+		target := strings.ToLower(strings.TrimSpace(parts[0]))
+		if principal.AuthMethod == "password_session" && target == principal.Username {
+			writeError(w, http.StatusBadRequest, "administrators cannot delete their own active account")
+			return
+		}
+		err := c.store.DeleteAdmin(target)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "admin not found")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"deleted": target})
+
+	default:
+		writeError(w, http.StatusNotFound, "unknown admin account action")
+	}
+}
 
 func (c *Controller) handleAdminUsers(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if _, ok := c.requireAdmin(w, r); !ok {
+	if _, _, ok := c.requireAdmin(w, r); !ok {
 		return
 	}
 	users, err := c.store.ListUsers()
@@ -580,8 +851,7 @@ func (c *Controller) handleAdminUsers(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *Controller) handleAdminUserItem(w http.ResponseWriter, r *http.Request) {
-	adminUser, ok := c.requireAdmin(w, r)
-	if !ok {
+	if _, _, ok := c.requireAdmin(w, r); !ok {
 		return
 	}
 	if r.Method != http.MethodPut {
@@ -591,69 +861,32 @@ func (c *Controller) handleAdminUserItem(w http.ResponseWriter, r *http.Request)
 
 	rest := strings.TrimPrefix(r.URL.Path, "/api/v1/admin/users/")
 	parts := strings.Split(strings.Trim(rest, "/"), "/")
-	if len(parts) != 2 || parts[0] == "" {
+	if len(parts) != 2 || parts[0] == "" || parts[1] != "disabled" {
 		writeError(w, http.StatusNotFound, "unknown admin user action")
 		return
 	}
-	targetUserID, action := parts[0], parts[1]
+	targetUserID := parts[0]
 
-	switch action {
-	case "role":
-		var req struct {
-			Role string `json:"role"`
-		}
-		if err := decodeJSON(r, &req); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		if targetUserID == adminUser.ID && strings.EqualFold(strings.TrimSpace(req.Role), store.RoleUser) {
-			writeError(w, http.StatusBadRequest, "administrators cannot demote themselves")
-			return
-		}
-		updated, err := c.store.SetUserRole(targetUserID, req.Role)
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "user not found")
-			return
-		}
-		if errors.Is(err, store.ErrInvalidRole) {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to update user role")
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"user": updated})
-
-	case "disabled":
-		var req struct {
-			Disabled bool `json:"disabled"`
-		}
-		if err := decodeJSON(r, &req); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		if targetUserID == adminUser.ID && req.Disabled {
-			writeError(w, http.StatusBadRequest, "administrators cannot disable themselves")
-			return
-		}
-		updated, err := c.store.SetUserDisabled(targetUserID, req.Disabled)
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "user not found")
-			return
-		}
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to update user status")
-			return
-		}
-		if req.Disabled {
-			c.cluster.BroadcastDisconnectUser(targetUserID)
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"user": updated})
-
-	default:
-		writeError(w, http.StatusNotFound, "unknown admin user action")
+	var req struct {
+		Disabled bool `json:"disabled"`
 	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	updated, err := c.store.SetUserDisabled(targetUserID, req.Disabled)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "user not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to update user status")
+		return
+	}
+	if req.Disabled {
+		c.cluster.BroadcastDisconnectUser(targetUserID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"user": updated})
 }
 
 func (c *Controller) handleAdminDomains(w http.ResponseWriter, r *http.Request) {
@@ -661,7 +894,7 @@ func (c *Controller) handleAdminDomains(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if _, ok := c.requireAdmin(w, r); !ok {
+	if _, _, ok := c.requireAdmin(w, r); !ok {
 		return
 	}
 	domains, err := c.store.ListAllDomains()
@@ -680,7 +913,7 @@ func (c *Controller) handleAdminDomainItem(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if _, ok := c.requireAdmin(w, r); !ok {
+	if _, _, ok := c.requireAdmin(w, r); !ok {
 		return
 	}
 	domain := tunnelfile.NormalizeDomain(strings.TrimPrefix(r.URL.Path, "/api/v1/admin/domains/"))
@@ -706,7 +939,7 @@ func (c *Controller) handleAdminTunnels(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if _, ok := c.requireAdmin(w, r); !ok {
+	if _, _, ok := c.requireAdmin(w, r); !ok {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -719,7 +952,7 @@ func (c *Controller) handleAdminTunnelItem(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if _, ok := c.requireAdmin(w, r); !ok {
+	if _, _, ok := c.requireAdmin(w, r); !ok {
 		return
 	}
 	tunnelID := strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/api/v1/admin/tunnels/"))
@@ -739,13 +972,17 @@ func (c *Controller) handleAdminNodes(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if _, ok := c.requireAdmin(w, r); !ok {
+	if _, _, ok := c.requireAdmin(w, r); !ok {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"nodes": c.cluster.ListNodes(),
 	})
 }
+
+// =============================================================================
+// Helpers & Auth Middlewares
+// =============================================================================
 
 func (c *Controller) verifyOrChallengeDomain(ctx context.Context, userID, domain string) (api.DomainVerificationStatus, error) {
 	existing, err := c.store.GetDomain(domain)
@@ -818,39 +1055,79 @@ func (c *Controller) verifyOrChallengeDomain(ctx context.Context, userID, domain
 	}, nil
 }
 
-func (c *Controller) authenticate(w http.ResponseWriter, r *http.Request) (*store.User, string, bool) {
-	header := strings.TrimSpace(r.Header.Get("Authorization"))
-	if !strings.HasPrefix(strings.ToLower(header), "bearer ") {
-		writeError(w, http.StatusUnauthorized, "missing or invalid Authorization bearer token")
-		return nil, "", false
-	}
-	rawToken := strings.TrimSpace(header[len("bearer "):])
+func (c *Controller) authenticateUser(w http.ResponseWriter, r *http.Request) (*store.User, *store.APIToken, string, bool) {
+	rawToken := extractBearer(r.Header.Get("Authorization"))
 	if rawToken == "" {
-		writeError(w, http.StatusUnauthorized, "empty bearer token")
-		return nil, "", false
+		writeError(w, http.StatusUnauthorized, "missing or invalid Authorization bearer token")
+		return nil, nil, "", false
 	}
-	user, err := c.store.AuthenticateToken(rawToken)
+	user, tok, err := c.store.AuthenticateToken(rawToken)
+	if errors.Is(err, store.ErrTokenExpired) {
+		writeError(w, http.StatusUnauthorized, "token expired")
+		return nil, nil, "", false
+	}
 	if errors.Is(err, store.ErrUserDisabled) {
 		writeError(w, http.StatusForbidden, "account is disabled by an administrator")
-		return nil, "", false
+		return nil, nil, "", false
 	}
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, "invalid or revoked token")
-		return nil, "", false
+		return nil, nil, "", false
 	}
-	return user, rawToken, true
+	return user, tok, rawToken, true
 }
 
-func (c *Controller) requireAdmin(w http.ResponseWriter, r *http.Request) (*store.User, bool) {
-	user, _, ok := c.authenticate(w, r)
-	if !ok {
-		return nil, false
+func (c *Controller) requireAdmin(w http.ResponseWriter, r *http.Request) (*api.AdminPrincipal, string, bool) {
+	adminKeyHeader := strings.TrimSpace(r.Header.Get(HeaderAdminKey))
+	bearer := extractBearer(r.Header.Get("Authorization"))
+
+	// 1. Check static master Admin Key (via X-Admin-Key or Authorization: Bearer <admin-key>).
+	if c.cfg.AdminKey != "" {
+		if adminKeyHeader != "" && subtle.ConstantTimeCompare([]byte(adminKeyHeader), []byte(c.cfg.AdminKey)) == 1 {
+			return &api.AdminPrincipal{Username: "admin-key", AuthMethod: "admin_key"}, adminKeyHeader, true
+		}
+		if bearer != "" && subtle.ConstantTimeCompare([]byte(bearer), []byte(c.cfg.AdminKey)) == 1 {
+			return &api.AdminPrincipal{Username: "admin-key", AuthMethod: "admin_key"}, bearer, true
+		}
 	}
-	if !user.IsAdmin() {
-		writeError(w, http.StatusForbidden, "administrator privileges required")
-		return nil, false
+
+	// 2. Check independent Admin password session token (fta_...).
+	if strings.HasPrefix(bearer, "fta_") {
+		admin, tok, err := c.store.AuthenticateAdminToken(bearer)
+		if errors.Is(err, store.ErrTokenExpired) {
+			writeError(w, http.StatusUnauthorized, "admin session token expired")
+			return nil, "", false
+		}
+		if err != nil {
+			writeError(w, http.StatusUnauthorized, "invalid or revoked admin session token")
+			return nil, "", false
+		}
+		exp := tok.ExpiresAt
+		return &api.AdminPrincipal{
+			Username:   admin.Username,
+			AuthMethod: "password_session",
+			ExpiresAt:  &exp,
+		}, bearer, true
 	}
-	return user, true
+
+	// 3. Explicitly reject GitHub user tokens (ft_...) with 403 Forbidden.
+	if strings.HasPrefix(bearer, "ft_") {
+		writeError(w, http.StatusForbidden, "administrator credentials required (GitHub user tokens cannot access admin APIs)")
+		return nil, "", false
+	}
+
+	writeError(w, http.StatusUnauthorized, "missing or invalid administrator credentials")
+	return nil, "", false
+}
+
+func (c *Controller) resolveUserTokenTTL(ttlSeconds int64, noExpiry bool) time.Duration {
+	if noExpiry {
+		return 0
+	}
+	if ttlSeconds > 0 {
+		return time.Duration(ttlSeconds) * time.Second
+	}
+	return c.cfg.DefaultTokenTTL
 }
 
 func (c *Controller) resolveControlBaseURL(r *http.Request) string {
@@ -862,6 +1139,27 @@ func (c *Controller) resolveControlBaseURL(r *http.Request) string {
 		scheme = "https"
 	}
 	return fmt.Sprintf("%s://%s", scheme, r.Host)
+}
+
+func toTokenInfo(tok store.APIToken, currentTokenID string, now time.Time) api.TokenInfo {
+	return api.TokenInfo{
+		ID:         tok.ID,
+		Label:      tok.Label,
+		TokenHint:  tok.TokenHint,
+		CreatedAt:  tok.CreatedAt,
+		ExpiresAt:  tok.ExpiresAt,
+		LastUsedAt: tok.LastUsedAt,
+		Expired:    tok.IsExpired(now),
+		Current:    currentTokenID != "" && tok.ID == currentTokenID,
+	}
+}
+
+func extractBearer(header string) string {
+	h := strings.TrimSpace(header)
+	if !strings.HasPrefix(strings.ToLower(h), "bearer ") {
+		return ""
+	}
+	return strings.TrimSpace(h[len("bearer "):])
 }
 
 func decodeJSON(r *http.Request, dst any) error {

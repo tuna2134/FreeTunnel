@@ -30,3 +30,22 @@ type NodeInfo struct {
 	TunnelPublicURL string    `json:"tunnel_public_url,omitempty"`
 	ConnectedAt     time.Time `json:"connected_at"`
 }
+
+// TokenInfo describes a regular user's API token without exposing the secret or hash.
+type TokenInfo struct {
+	ID         string     `json:"id"`
+	Label      string     `json:"label"`
+	TokenHint  string     `json:"token_hint,omitempty"`
+	CreatedAt  time.Time  `json:"created_at"`
+	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
+	LastUsedAt time.Time  `json:"last_used_at,omitempty"`
+	Expired    bool       `json:"expired"`
+	Current    bool       `json:"current,omitempty"`
+}
+
+// AdminPrincipal identifies the currently authenticated administrator.
+type AdminPrincipal struct {
+	Username   string     `json:"username"`
+	AuthMethod string     `json:"auth_method"` // "admin_key" or "password_session"
+	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
+}

@@ -9,23 +9,23 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
-)
-
-const (
-	RoleUser  = "user"
-	RoleAdmin = "admin"
+	"golang.org/x/crypto/bcrypt"
 )
 
 var (
 	bucketUsers            = []byte("users")
 	bucketUsersByGitHubID  = []byte("users_by_github_id")
 	bucketTokens           = []byte("tokens")
+	bucketTokensByID       = []byte("tokens_by_id")
+	bucketAdmins           = []byte("admins")
+	bucketAdminTokens      = []byte("admin_tokens")
 	bucketDomains          = []byte("domains")
 	bucketDomainChallenges = []byte("domain_challenges")
 	bucketLoginSessions    = []byte("login_sessions")
@@ -33,18 +33,23 @@ var (
 
 var (
 	ErrNotFound            = errors.New("not found")
+	ErrAlreadyExists       = errors.New("already exists")
+	ErrForbidden           = errors.New("forbidden")
 	ErrDomainOwnedByOthers = errors.New("domain is already verified by another user")
 	ErrSessionExpired      = errors.New("login session expired")
+	ErrTokenExpired        = errors.New("token expired")
 	ErrUserDisabled        = errors.New("user account is disabled")
-	ErrInvalidRole         = errors.New("invalid role (must be \"admin\" or \"user\")")
+	ErrInvalidCredentials  = errors.New("invalid credentials")
 )
 
-// User represents a FreeTunnel user linked to a GitHub account.
+var adminUsernameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,62}$`)
+
+// User represents a regular FreeTunnel end user linked to a GitHub account.
+// Regular users can only manage their own tunnels, domains, and API tokens.
 type User struct {
 	ID          string    `json:"id"`
 	GitHubID    int64     `json:"github_id"`
 	GitHubLogin string    `json:"github_login"`
-	Role        string    `json:"role"`
 	Disabled    bool      `json:"disabled,omitempty"`
 	Name        string    `json:"name,omitempty"`
 	Email       string    `json:"email,omitempty"`
@@ -53,21 +58,58 @@ type User struct {
 	UpdatedAt   time.Time `json:"updated_at"`
 }
 
-// IsAdmin reports whether the user holds the administrator role.
-func (u *User) IsAdmin() bool {
-	return u != nil && u.Role == RoleAdmin
-}
-
-// APIToken stores metadata for an issued bearer token (keyed by SHA-256 hash).
+// APIToken stores metadata for a user's bearer token (keyed in bbolt by SHA-256 hash).
 type APIToken struct {
-	TokenHash  string    `json:"token_hash"`
-	UserID     string    `json:"user_id"`
-	Label      string    `json:"label,omitempty"`
-	CreatedAt  time.Time `json:"created_at"`
-	LastUsedAt time.Time `json:"last_used_at,omitempty"`
+	ID         string     `json:"id"`
+	TokenHash  string     `json:"-"`
+	TokenHint  string     `json:"token_hint,omitempty"`
+	UserID     string     `json:"user_id"`
+	Label      string     `json:"label"`
+	CreatedAt  time.Time  `json:"created_at"`
+	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
+	LastUsedAt time.Time  `json:"last_used_at,omitempty"`
 }
 
-// DomainRecord represents a verified domain owned by a specific user.
+// IsExpired reports whether this token has passed its expiration timestamp.
+func (t *APIToken) IsExpired(now time.Time) bool {
+	return t != nil && t.ExpiresAt != nil && now.After(*t.ExpiresAt)
+}
+
+// Admin represents an independent administrator account (public-safe view, no password hash).
+// Admin accounts are completely decoupled from GitHub users.
+type Admin struct {
+	Username  string    `json:"username"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+type storedAdmin struct {
+	Username     string    `json:"username"`
+	PasswordHash string    `json:"password_hash"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+func (a storedAdmin) toPublic() Admin {
+	return Admin{
+		Username:  a.Username,
+		CreatedAt: a.CreatedAt,
+		UpdatedAt: a.UpdatedAt,
+	}
+}
+
+// AdminToken stores metadata for a time-limited administrator bearer session token.
+type AdminToken struct {
+	ID            string    `json:"id"`
+	TokenHash     string    `json:"-"`
+	AdminUsername string    `json:"admin_username"`
+	Label         string    `json:"label,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
+	ExpiresAt     time.Time `json:"expires_at"`
+	LastUsedAt    time.Time `json:"last_used_at,omitempty"`
+}
+
+// DomainRecord represents a verified domain owned by a specific GitHub user.
 type DomainRecord struct {
 	Domain      string    `json:"domain"`
 	UserID      string    `json:"user_id"`
@@ -91,14 +133,16 @@ type DomainChallenge struct {
 
 // LoginSession tracks an in-flight CLI GitHub OAuth login request.
 type LoginSession struct {
-	ID          string    `json:"id"`
-	State       string    `json:"state"`
-	Status      string    `json:"status"` // "pending", "completed"
-	UserID      string    `json:"user_id,omitempty"`
-	GitHubLogin string    `json:"github_login,omitempty"`
-	RawToken    string    `json:"raw_token,omitempty"`
-	CreatedAt   time.Time `json:"created_at"`
-	ExpiresAt   time.Time `json:"expires_at"`
+	ID          string     `json:"id"`
+	State       string     `json:"state"`
+	Status      string     `json:"status"` // "pending", "completed"
+	UserID      string     `json:"user_id,omitempty"`
+	GitHubLogin string     `json:"github_login,omitempty"`
+	RawToken    string     `json:"raw_token,omitempty"`
+	TokenID     string     `json:"token_id,omitempty"`
+	TokenExpiry *time.Time `json:"token_expiry,omitempty"`
+	CreatedAt   time.Time  `json:"created_at"`
+	ExpiresAt   time.Time  `json:"expires_at"`
 }
 
 // Store provides bbolt-backed persistence for FreeTunnel.
@@ -124,6 +168,9 @@ func Open(path string) (*Store, error) {
 			bucketUsers,
 			bucketUsersByGitHubID,
 			bucketTokens,
+			bucketTokensByID,
+			bucketAdmins,
+			bucketAdminTokens,
 			bucketDomains,
 			bucketDomainChallenges,
 			bucketLoginSessions,
@@ -151,10 +198,294 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
-// UpsertGitHubUser creates or updates a user linked to a GitHub account.
-// If promoteAdmin is true, the user is granted the admin role; otherwise existing roles are preserved
-// and new users default to RoleUser.
-func (s *Store) UpsertGitHubUser(githubID int64, login, name, email, avatarURL string, promoteAdmin bool) (*User, error) {
+// =============================================================================
+// Independent Admin Account Management (username + bcrypt password)
+// =============================================================================
+
+func normalizeAdminUsername(username string) (string, error) {
+	u := strings.ToLower(strings.TrimSpace(username))
+	if !adminUsernameRe.MatchString(u) {
+		return "", fmt.Errorf("invalid admin username %q (must be 2-63 lowercase letters, digits, '.', '_', or '-')", username)
+	}
+	return u, nil
+}
+
+func hashPassword(plain string) (string, error) {
+	if len(plain) < 8 {
+		return "", fmt.Errorf("admin password must be at least 8 characters")
+	}
+	h, err := bcrypt.GenerateFromPassword([]byte(plain), bcrypt.DefaultCost)
+	if err != nil {
+		return "", err
+	}
+	return string(h), nil
+}
+
+// UpsertAdmin creates or updates an administrator account (used for bootstrap on startup).
+func (s *Store) UpsertAdmin(username, plainPassword string) (*Admin, error) {
+	u, err := normalizeAdminUsername(username)
+	if err != nil {
+		return nil, err
+	}
+	pwHash, err := hashPassword(plainPassword)
+	if err != nil {
+		return nil, err
+	}
+
+	var rec storedAdmin
+	now := time.Now().UTC()
+	err = s.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bucketAdmins)
+		if raw := b.Get([]byte(u)); raw != nil {
+			_ = json.Unmarshal(raw, &rec)
+		}
+		if rec.CreatedAt.IsZero() {
+			rec.CreatedAt = now
+		}
+		rec.Username = u
+		rec.PasswordHash = pwHash
+		rec.UpdatedAt = now
+		encoded, err := json.Marshal(rec)
+		if err != nil {
+			return err
+		}
+		return b.Put([]byte(u), encoded)
+	})
+	if err != nil {
+		return nil, err
+	}
+	pub := rec.toPublic()
+	return &pub, nil
+}
+
+// CreateAdmin creates a new administrator account and fails with ErrAlreadyExists if the username is taken.
+func (s *Store) CreateAdmin(username, plainPassword string) (*Admin, error) {
+	u, err := normalizeAdminUsername(username)
+	if err != nil {
+		return nil, err
+	}
+	pwHash, err := hashPassword(plainPassword)
+	if err != nil {
+		return nil, err
+	}
+
+	now := time.Now().UTC()
+	rec := storedAdmin{
+		Username:     u,
+		PasswordHash: pwHash,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	err = s.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bucketAdmins)
+		if b.Get([]byte(u)) != nil {
+			return ErrAlreadyExists
+		}
+		encoded, err := json.Marshal(rec)
+		if err != nil {
+			return err
+		}
+		return b.Put([]byte(u), encoded)
+	})
+	if err != nil {
+		return nil, err
+	}
+	pub := rec.toPublic()
+	return &pub, nil
+}
+
+// UpdateAdminPassword changes an existing administrator's password and revokes their active sessions.
+func (s *Store) UpdateAdminPassword(username, plainPassword string) error {
+	u, err := normalizeAdminUsername(username)
+	if err != nil {
+		return err
+	}
+	pwHash, err := hashPassword(plainPassword)
+	if err != nil {
+		return err
+	}
+
+	return s.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bucketAdmins)
+		raw := b.Get([]byte(u))
+		if raw == nil {
+			return ErrNotFound
+		}
+		var rec storedAdmin
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			return err
+		}
+		rec.PasswordHash = pwHash
+		rec.UpdatedAt = time.Now().UTC()
+		encoded, err := json.Marshal(rec)
+		if err != nil {
+			return err
+		}
+		if err := b.Put([]byte(u), encoded); err != nil {
+			return err
+		}
+		return revokeAdminTokensTx(tx.Bucket(bucketAdminTokens), u)
+	})
+}
+
+// DeleteAdmin removes an administrator account and revokes all their session tokens.
+func (s *Store) DeleteAdmin(username string) error {
+	u, err := normalizeAdminUsername(username)
+	if err != nil {
+		return err
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bucketAdmins)
+		if b.Get([]byte(u)) == nil {
+			return ErrNotFound
+		}
+		if err := b.Delete([]byte(u)); err != nil {
+			return err
+		}
+		return revokeAdminTokensTx(tx.Bucket(bucketAdminTokens), u)
+	})
+}
+
+// ListAdmins returns all registered administrator accounts (without password hashes).
+func (s *Store) ListAdmins() ([]Admin, error) {
+	var admins []Admin
+	err := s.db.View(func(tx *bolt.Tx) error {
+		return tx.Bucket(bucketAdmins).ForEach(func(_, v []byte) error {
+			var a storedAdmin
+			if err := json.Unmarshal(v, &a); err != nil {
+				return err
+			}
+			admins = append(admins, a.toPublic())
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(admins, func(i, j int) bool {
+		return admins[i].Username < admins[j].Username
+	})
+	return admins, nil
+}
+
+// AuthenticateAdminPassword verifies an administrator's username and password using bcrypt.
+func (s *Store) AuthenticateAdminPassword(username, plainPassword string) (*Admin, error) {
+	u := strings.ToLower(strings.TrimSpace(username))
+	if u == "" || plainPassword == "" {
+		return nil, ErrInvalidCredentials
+	}
+
+	var rec storedAdmin
+	err := s.db.View(func(tx *bolt.Tx) error {
+		raw := tx.Bucket(bucketAdmins).Get([]byte(u))
+		if raw == nil {
+			return ErrInvalidCredentials
+		}
+		return json.Unmarshal(raw, &rec)
+	})
+	if err != nil {
+		return nil, ErrInvalidCredentials
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(rec.PasswordHash), []byte(plainPassword)); err != nil {
+		return nil, ErrInvalidCredentials
+	}
+	pub := rec.toPublic()
+	return &pub, nil
+}
+
+// CreateAdminToken issues a time-limited administrator bearer token (fta_<hex>).
+func (s *Store) CreateAdminToken(username, label string, ttl time.Duration) (string, *AdminToken, error) {
+	if ttl <= 0 {
+		ttl = 24 * time.Hour
+	}
+	u := strings.ToLower(strings.TrimSpace(username))
+	secret, err := randomHex(32)
+	if err != nil {
+		return "", nil, err
+	}
+	idHex, err := randomHex(8)
+	if err != nil {
+		return "", nil, err
+	}
+	rawToken := "fta_" + secret
+	tokenHash := HashToken(rawToken)
+	now := time.Now().UTC()
+
+	rec := AdminToken{
+		ID:            "atok_" + idHex,
+		TokenHash:     tokenHash,
+		AdminUsername: u,
+		Label:         label,
+		CreatedAt:     now,
+		ExpiresAt:     now.Add(ttl),
+		LastUsedAt:    now,
+	}
+
+	err = s.db.Update(func(tx *bolt.Tx) error {
+		if tx.Bucket(bucketAdmins).Get([]byte(u)) == nil {
+			return ErrNotFound
+		}
+		encoded, err := json.Marshal(rec)
+		if err != nil {
+			return err
+		}
+		return tx.Bucket(bucketAdminTokens).Put([]byte(tokenHash), encoded)
+	})
+	if err != nil {
+		return "", nil, err
+	}
+	return rawToken, &rec, nil
+}
+
+// AuthenticateAdminToken validates an administrator bearer token and verifies expiration.
+func (s *Store) AuthenticateAdminToken(rawToken string) (*Admin, *AdminToken, error) {
+	tokenHash := HashToken(rawToken)
+	now := time.Now().UTC()
+	var admin Admin
+	var tok AdminToken
+
+	err := s.db.View(func(tx *bolt.Tx) error {
+		tokRaw := tx.Bucket(bucketAdminTokens).Get([]byte(tokenHash))
+		if tokRaw == nil {
+			return ErrNotFound
+		}
+		if err := json.Unmarshal(tokRaw, &tok); err != nil {
+			return err
+		}
+		if now.After(tok.ExpiresAt) {
+			return ErrTokenExpired
+		}
+		adminRaw := tx.Bucket(bucketAdmins).Get([]byte(tok.AdminUsername))
+		if adminRaw == nil {
+			return ErrNotFound
+		}
+		var stored storedAdmin
+		if err := json.Unmarshal(adminRaw, &stored); err != nil {
+			return err
+		}
+		admin = stored.toPublic()
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return &admin, &tok, nil
+}
+
+// RevokeAdminToken deletes an administrator session token.
+func (s *Store) RevokeAdminToken(rawToken string) error {
+	tokenHash := HashToken(rawToken)
+	return s.db.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket(bucketAdminTokens).Delete([]byte(tokenHash))
+	})
+}
+
+// =============================================================================
+// Regular GitHub User Management & Multi-Token Lifecycle
+// =============================================================================
+
+// UpsertGitHubUser creates or updates a regular user linked to a GitHub account.
+func (s *Store) UpsertGitHubUser(githubID int64, login, name, email, avatarURL string) (*User, error) {
 	if githubID <= 0 {
 		return nil, fmt.Errorf("invalid github_id: %d", githubID)
 	}
@@ -187,12 +518,6 @@ func (s *Store) UpsertGitHubUser(githubID int64, login, name, email, avatarURL s
 			result.CreatedAt = now
 		}
 
-		if promoteAdmin {
-			result.Role = RoleAdmin
-		} else if result.Role == "" {
-			result.Role = RoleUser
-		}
-
 		result.GitHubID = githubID
 		result.GitHubLogin = login
 		result.Name = name
@@ -218,7 +543,7 @@ func (s *Store) UpsertGitHubUser(githubID int64, login, name, email, avatarURL s
 	return &result, nil
 }
 
-// GetUser retrieves a user by internal ID.
+// GetUser retrieves a regular GitHub user by internal ID.
 func (s *Store) GetUser(userID string) (*User, error) {
 	var u User
 	err := s.db.View(func(tx *bolt.Tx) error {
@@ -231,13 +556,10 @@ func (s *Store) GetUser(userID string) (*User, error) {
 	if err != nil {
 		return nil, err
 	}
-	if u.Role == "" {
-		u.Role = RoleUser
-	}
 	return &u, nil
 }
 
-// ListUsers returns all registered users sorted by creation time (admin operation).
+// ListUsers returns all registered GitHub users sorted by creation time (admin operation).
 func (s *Store) ListUsers() ([]User, error) {
 	var users []User
 	err := s.db.View(func(tx *bolt.Tx) error {
@@ -245,9 +567,6 @@ func (s *Store) ListUsers() ([]User, error) {
 			var u User
 			if err := json.Unmarshal(v, &u); err != nil {
 				return err
-			}
-			if u.Role == "" {
-				u.Role = RoleUser
 			}
 			users = append(users, u)
 			return nil
@@ -265,38 +584,7 @@ func (s *Store) ListUsers() ([]User, error) {
 	return users, nil
 }
 
-// SetUserRole updates a user's role ("admin" or "user") (admin operation).
-func (s *Store) SetUserRole(userID, role string) (*User, error) {
-	role = strings.TrimSpace(strings.ToLower(role))
-	if role != RoleAdmin && role != RoleUser {
-		return nil, ErrInvalidRole
-	}
-
-	var u User
-	err := s.db.Update(func(tx *bolt.Tx) error {
-		b := tx.Bucket(bucketUsers)
-		raw := b.Get([]byte(userID))
-		if raw == nil {
-			return ErrNotFound
-		}
-		if err := json.Unmarshal(raw, &u); err != nil {
-			return err
-		}
-		u.Role = role
-		u.UpdatedAt = time.Now().UTC()
-		encoded, err := json.Marshal(u)
-		if err != nil {
-			return err
-		}
-		return b.Put([]byte(userID), encoded)
-	})
-	if err != nil {
-		return nil, err
-	}
-	return &u, nil
-}
-
-// SetUserDisabled enables or disables a user account. Disabling a user revokes all their API tokens.
+// SetUserDisabled enables or disables a GitHub user account. Disabling revokes all their API tokens.
 func (s *Store) SetUserDisabled(userID string, disabled bool) (*User, error) {
 	var u User
 	err := s.db.Update(func(tx *bolt.Tx) error {
@@ -308,9 +596,6 @@ func (s *Store) SetUserDisabled(userID string, disabled bool) (*User, error) {
 		if err := json.Unmarshal(raw, &u); err != nil {
 			return err
 		}
-		if u.Role == "" {
-			u.Role = RoleUser
-		}
 		u.Disabled = disabled
 		u.UpdatedAt = time.Now().UTC()
 		encoded, err := json.Marshal(u)
@@ -321,7 +606,7 @@ func (s *Store) SetUserDisabled(userID string, disabled bool) (*User, error) {
 			return err
 		}
 		if disabled {
-			if err := revokeUserTokensTx(tx.Bucket(bucketTokens), userID); err != nil {
+			if err := revokeUserTokensTx(tx.Bucket(bucketTokens), tx.Bucket(bucketTokensByID), userID); err != nil {
 				return err
 			}
 		}
@@ -333,21 +618,40 @@ func (s *Store) SetUserDisabled(userID string, disabled bool) (*User, error) {
 	return &u, nil
 }
 
-// CreateAPIToken generates a new random bearer token, stores its SHA-256 hash in bbolt, and returns the raw token.
-func (s *Store) CreateAPIToken(userID, label string) (string, error) {
+// CreateAPIToken generates a new random bearer token for userID with optional TTL (ttl <= 0 means no expiration),
+// stores its SHA-256 hash and metadata in bbolt, and returns the raw token (shown once) and metadata.
+func (s *Store) CreateAPIToken(userID, label string, ttl time.Duration) (string, *APIToken, error) {
 	secret, err := randomHex(32)
 	if err != nil {
-		return "", err
+		return "", nil, err
+	}
+	idHex, err := randomHex(8)
+	if err != nil {
+		return "", nil, err
 	}
 	rawToken := "ft_" + secret
 	tokenHash := HashToken(rawToken)
 	now := time.Now().UTC()
 
+	var expiresAt *time.Time
+	if ttl > 0 {
+		exp := now.Add(ttl)
+		expiresAt = &exp
+	}
+
+	label = strings.TrimSpace(label)
+	if label == "" {
+		label = "default"
+	}
+
 	rec := APIToken{
+		ID:         "tok_" + idHex,
 		TokenHash:  tokenHash,
+		TokenHint:  rawToken[:7] + "..." + rawToken[len(rawToken)-4:],
 		UserID:     userID,
 		Label:      label,
 		CreatedAt:  now,
+		ExpiresAt:  expiresAt,
 		LastUsedAt: now,
 	}
 
@@ -367,27 +671,36 @@ func (s *Store) CreateAPIToken(userID, label string) (string, error) {
 		if err != nil {
 			return err
 		}
-		return tx.Bucket(bucketTokens).Put([]byte(tokenHash), encoded)
+		if err := tx.Bucket(bucketTokens).Put([]byte(tokenHash), encoded); err != nil {
+			return err
+		}
+		return tx.Bucket(bucketTokensByID).Put([]byte(rec.ID), []byte(tokenHash))
 	})
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	return rawToken, nil
+	return rawToken, &rec, nil
 }
 
-// AuthenticateToken validates a bearer token and returns the associated active user.
-func (s *Store) AuthenticateToken(rawToken string) (*User, error) {
+// AuthenticateToken validates a user bearer token, enforces expiration & active user status,
+// and opportunistically updates LastUsedAt.
+func (s *Store) AuthenticateToken(rawToken string) (*User, *APIToken, error) {
 	tokenHash := HashToken(rawToken)
+	now := time.Now().UTC()
 	var user User
+	var tok APIToken
+	var needsLastUsedUpdate bool
 
 	err := s.db.View(func(tx *bolt.Tx) error {
 		tokRaw := tx.Bucket(bucketTokens).Get([]byte(tokenHash))
 		if tokRaw == nil {
 			return ErrNotFound
 		}
-		var tok APIToken
 		if err := json.Unmarshal(tokRaw, &tok); err != nil {
 			return err
+		}
+		if tok.IsExpired(now) {
+			return ErrTokenExpired
 		}
 		userRaw := tx.Bucket(bucketUsers).Get([]byte(tok.UserID))
 		if userRaw == nil {
@@ -396,27 +709,116 @@ func (s *Store) AuthenticateToken(rawToken string) (*User, error) {
 		if err := json.Unmarshal(userRaw, &user); err != nil {
 			return err
 		}
-		if user.Role == "" {
-			user.Role = RoleUser
-		}
 		if user.Disabled {
 			return ErrUserDisabled
+		}
+		if now.Sub(tok.LastUsedAt) > time.Minute {
+			needsLastUsedUpdate = true
 		}
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return &user, nil
+
+	if needsLastUsedUpdate {
+		_ = s.db.Update(func(tx *bolt.Tx) error {
+			b := tx.Bucket(bucketTokens)
+			raw := b.Get([]byte(tokenHash))
+			if raw == nil {
+				return nil
+			}
+			var cur APIToken
+			if err := json.Unmarshal(raw, &cur); err != nil {
+				return nil
+			}
+			cur.LastUsedAt = now
+			if encoded, err := json.Marshal(cur); err == nil {
+				_ = b.Put([]byte(tokenHash), encoded)
+				tok.LastUsedAt = now
+			}
+			return nil
+		})
+	}
+
+	return &user, &tok, nil
 }
 
-// RevokeToken deletes a bearer token from bbolt.
+// ListUserTokens returns all API tokens owned by userID, newest first.
+func (s *Store) ListUserTokens(userID string) ([]APIToken, error) {
+	var tokens []APIToken
+	err := s.db.View(func(tx *bolt.Tx) error {
+		return tx.Bucket(bucketTokens).ForEach(func(_, v []byte) error {
+			var tok APIToken
+			if err := json.Unmarshal(v, &tok); err != nil {
+				return err
+			}
+			if tok.UserID == userID {
+				tokens = append(tokens, tok)
+			}
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(tokens, func(i, j int) bool {
+		if tokens[i].CreatedAt.Equal(tokens[j].CreatedAt) {
+			return tokens[i].ID < tokens[j].ID
+		}
+		return tokens[i].CreatedAt.After(tokens[j].CreatedAt)
+	})
+	return tokens, nil
+}
+
+// RevokeUserTokenByID revokes a specific token ID if and only if it belongs to userID.
+func (s *Store) RevokeUserTokenByID(userID, tokenID string) error {
+	return s.db.Update(func(tx *bolt.Tx) error {
+		byID := tx.Bucket(bucketTokensByID)
+		byHash := tx.Bucket(bucketTokens)
+
+		hashBytes := byID.Get([]byte(tokenID))
+		if hashBytes == nil {
+			return ErrNotFound
+		}
+		raw := byHash.Get(hashBytes)
+		if raw == nil {
+			_ = byID.Delete([]byte(tokenID))
+			return ErrNotFound
+		}
+		var tok APIToken
+		if err := json.Unmarshal(raw, &tok); err != nil {
+			return err
+		}
+		if tok.UserID != userID {
+			return ErrForbidden
+		}
+		if err := byHash.Delete(hashBytes); err != nil {
+			return err
+		}
+		return byID.Delete([]byte(tokenID))
+	})
+}
+
+// RevokeToken deletes a bearer token from bbolt by its raw secret.
 func (s *Store) RevokeToken(rawToken string) error {
 	tokenHash := HashToken(rawToken)
 	return s.db.Update(func(tx *bolt.Tx) error {
-		return tx.Bucket(bucketTokens).Delete([]byte(tokenHash))
+		byHash := tx.Bucket(bucketTokens)
+		byID := tx.Bucket(bucketTokensByID)
+		if raw := byHash.Get([]byte(tokenHash)); raw != nil {
+			var tok APIToken
+			if json.Unmarshal(raw, &tok) == nil && tok.ID != "" {
+				_ = byID.Delete([]byte(tok.ID))
+			}
+		}
+		return byHash.Delete([]byte(tokenHash))
 	})
 }
+
+// =============================================================================
+// OAuth Login Sessions
+// =============================================================================
 
 // CreateLoginSession creates a short-lived OAuth login session for CLI polling.
 func (s *Store) CreateLoginSession(ttl time.Duration) (*LoginSession, error) {
@@ -501,7 +903,7 @@ func (s *Store) FindLoginSessionByState(state string) (*LoginSession, error) {
 }
 
 // CompleteLoginSession marks a login session completed and attaches the newly issued API token.
-func (s *Store) CompleteLoginSession(sessionID, userID, githubLogin, rawToken string) error {
+func (s *Store) CompleteLoginSession(sessionID, userID, githubLogin, rawToken string, tokMeta *APIToken) error {
 	return s.db.Update(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucketLoginSessions)
 		raw := b.Get([]byte(sessionID))
@@ -520,6 +922,10 @@ func (s *Store) CompleteLoginSession(sessionID, userID, githubLogin, rawToken st
 		sess.UserID = userID
 		sess.GitHubLogin = githubLogin
 		sess.RawToken = rawToken
+		if tokMeta != nil {
+			sess.TokenID = tokMeta.ID
+			sess.TokenExpiry = tokMeta.ExpiresAt
+		}
 		encoded, err := json.Marshal(sess)
 		if err != nil {
 			return err
@@ -534,6 +940,10 @@ func (s *Store) ConsumeLoginSession(sessionID string) error {
 		return tx.Bucket(bucketLoginSessions).Delete([]byte(sessionID))
 	})
 }
+
+// =============================================================================
+// Domains & CNAME Challenges
+// =============================================================================
 
 // GetDomain returns the verified domain record if one exists.
 func (s *Store) GetDomain(domain string) (*DomainRecord, error) {
@@ -610,7 +1020,6 @@ func (s *Store) ListAllDomains() ([]DomainRecord, error) {
 }
 
 // GetOrCreateDomainChallenge returns an existing CNAME challenge for (userID, domain) or creates a new one.
-// If the domain is already verified by another user, ErrDomainOwnedByOthers is returned.
 func (s *Store) GetOrCreateDomainChallenge(userID, domain, verifyBaseDomain string) (*DomainChallenge, error) {
 	var ch DomainChallenge
 	key := challengeKey(userID, domain)
@@ -765,11 +1174,35 @@ func randomHex(numBytes int) (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-func revokeUserTokensTx(b *bolt.Bucket, userID string) error {
-	var toDelete [][]byte
-	_ = b.ForEach(func(k, v []byte) error {
+func revokeUserTokensTx(byHash, byID *bolt.Bucket, userID string) error {
+	var hashes [][]byte
+	var ids [][]byte
+	_ = byHash.ForEach(func(k, v []byte) error {
 		var tok APIToken
 		if err := json.Unmarshal(v, &tok); err == nil && tok.UserID == userID {
+			hashes = append(hashes, append([]byte(nil), k...))
+			if tok.ID != "" {
+				ids = append(ids, []byte(tok.ID))
+			}
+		}
+		return nil
+	})
+	for _, k := range hashes {
+		if err := byHash.Delete(k); err != nil {
+			return err
+		}
+	}
+	for _, id := range ids {
+		_ = byID.Delete(id)
+	}
+	return nil
+}
+
+func revokeAdminTokensTx(b *bolt.Bucket, username string) error {
+	var toDelete [][]byte
+	_ = b.ForEach(func(k, v []byte) error {
+		var tok AdminToken
+		if err := json.Unmarshal(v, &tok); err == nil && tok.AdminUsername == username {
 			toDelete = append(toDelete, append([]byte(nil), k...))
 		}
 		return nil
