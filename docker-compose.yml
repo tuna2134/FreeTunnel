@@ -9,6 +9,7 @@ services:
     environment:
       GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
       GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+      FREETUNNEL_ADMIN_GITHUB_USERS: ${FREETUNNEL_ADMIN_GITHUB_USERS:-}
     command:
       - server
       - --db=/data/free-tunnel.db

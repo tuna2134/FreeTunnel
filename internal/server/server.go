@@ -28,22 +28,25 @@ type Config struct {
 	// VerifyBaseDomain is the base domain used in CNAME verification targets:
 	// <token>.verify.<VerifyBaseDomain>
 	VerifyBaseDomain string
-	// PublicHTTPPort / PublicHTTPSPort are informational values returned in tunnel status.
+	// AdminGitHubUsers is the list of GitHub logins automatically assigned the "admin" role.
+	AdminGitHubUsers []string
+	// PublicBaseURL is informational.
 	PublicBaseURL string
 	Logger        *log.Logger
 }
 
-// Server combines the FreeTunnel control plane (GitHub auth, domain verification, tunnel upgrade)
+// Server combines the FreeTunnel control plane (GitHub auth, RBAC, domain verification, tunnel upgrade)
 // with the public HTTP/HTTPS proxy handler.
 type Server struct {
-	cfg      Config
-	store    *store.Store
-	github   *auth.GitHubClient
-	verifier *dns.Verifier
-	registry *Registry
-	logger   *log.Logger
-	mux      *http.ServeMux
-	proxy    *ProxyHandler
+	cfg         Config
+	adminLogins map[string]struct{}
+	store       *store.Store
+	github      *auth.GitHubClient
+	verifier    *dns.Verifier
+	registry    *Registry
+	logger      *log.Logger
+	mux         *http.ServeMux
+	proxy       *ProxyHandler
 }
 
 // New constructs a FreeTunnel Server instance.
@@ -57,15 +60,25 @@ func New(cfg Config, st *store.Store, gh *auth.GitHubClient, verifier *dns.Verif
 	if verifier == nil {
 		verifier = dns.NewVerifier(nil)
 	}
+
+	adminLogins := make(map[string]struct{}, len(cfg.AdminGitHubUsers))
+	for _, login := range cfg.AdminGitHubUsers {
+		l := strings.ToLower(strings.TrimSpace(login))
+		if l != "" {
+			adminLogins[l] = struct{}{}
+		}
+	}
+
 	reg := NewRegistry()
 	s := &Server{
-		cfg:      cfg,
-		store:    st,
-		github:   gh,
-		verifier: verifier,
-		registry: reg,
-		logger:   cfg.Logger,
-		mux:      http.NewServeMux(),
+		cfg:         cfg,
+		adminLogins: adminLogins,
+		store:       st,
+		github:      gh,
+		verifier:    verifier,
+		registry:    reg,
+		logger:      cfg.Logger,
+		mux:         http.NewServeMux(),
 		proxy: &ProxyHandler{
 			Registry: reg,
 			Logger:   cfg.Logger,
@@ -90,22 +103,38 @@ func (s *Server) Registry() *Registry {
 	return s.registry
 }
 
+func (s *Server) isBootstrapAdmin(githubLogin string) bool {
+	_, ok := s.adminLogins[strings.ToLower(strings.TrimSpace(githubLogin))]
+	return ok
+}
+
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/healthz", s.handleHealthz)
+
+	// Authentication endpoints
 	s.mux.HandleFunc("/api/v1/auth/login", s.handleAuthLoginStart)
 	s.mux.HandleFunc("/api/v1/auth/login/", s.handleAuthLoginPoll)
 	s.mux.HandleFunc("/api/v1/auth/github-token", s.handleAuthGitHubToken)
 	s.mux.HandleFunc("/api/v1/auth/me", s.handleAuthMe)
 	s.mux.HandleFunc("/api/v1/auth/logout", s.handleAuthLogout)
-
 	s.mux.HandleFunc("/auth/github/start", s.handleGitHubOAuthStart)
 	s.mux.HandleFunc("/auth/github/callback", s.handleGitHubOAuthCallback)
 
+	// User-scoped endpoints (strictly limited to the authenticated user's own domains & tunnels)
 	s.mux.HandleFunc("/api/v1/domains", s.handleDomains)
 	s.mux.HandleFunc("/api/v1/domains/verify", s.handleDomainsVerify)
 	s.mux.HandleFunc("/api/v1/domains/", s.handleDomainItem)
-
+	s.mux.HandleFunc("/api/v1/tunnels", s.handleUserTunnels)
+	s.mux.HandleFunc("/api/v1/tunnels/", s.handleUserTunnelItem)
 	s.mux.HandleFunc("/api/v1/tunnel/connect", s.handleTunnelConnect)
+
+	// Admin-only endpoints (strictly require role == "admin")
+	s.mux.HandleFunc("/api/v1/admin/users", s.handleAdminUsers)
+	s.mux.HandleFunc("/api/v1/admin/users/", s.handleAdminUserItem)
+	s.mux.HandleFunc("/api/v1/admin/domains", s.handleAdminDomains)
+	s.mux.HandleFunc("/api/v1/admin/domains/", s.handleAdminDomainItem)
+	s.mux.HandleFunc("/api/v1/admin/tunnels", s.handleAdminTunnels)
+	s.mux.HandleFunc("/api/v1/admin/tunnels/", s.handleAdminTunnelItem)
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
@@ -145,8 +174,7 @@ func (s *Server) handleAuthLoginPoll(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	sessionID := strings.TrimPrefix(r.URL.Path, "/api/v1/auth/login/")
-	sessionID = strings.TrimSpace(sessionID)
+	sessionID := strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/api/v1/auth/login/"))
 	if sessionID == "" {
 		writeError(w, http.StatusBadRequest, "missing session_id")
 		return
@@ -254,9 +282,16 @@ func (s *Server) handleGitHubOAuthCallback(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	user, err := s.store.UpsertGitHubUser(ghUser.ID, ghUser.Login, ghUser.Name, ghUser.Email, ghUser.AvatarURL)
+	user, err := s.store.UpsertGitHubUser(
+		ghUser.ID, ghUser.Login, ghUser.Name, ghUser.Email, ghUser.AvatarURL,
+		s.isBootstrapAdmin(ghUser.Login),
+	)
 	if err != nil {
 		http.Error(w, "failed to save user", http.StatusInternalServerError)
+		return
+	}
+	if user.Disabled {
+		http.Error(w, "this account has been disabled by an administrator", http.StatusForbidden)
 		return
 	}
 
@@ -278,14 +313,13 @@ func (s *Server) handleGitHubOAuthCallback(w http.ResponseWriter, r *http.Reques
 <head><meta charset="utf-8"><title>FreeTunnel Login Complete</title></head>
 <body style="font-family: system-ui, sans-serif; max-width: 520px; margin: 4rem auto; text-align: center;">
   <h1>FreeTunnel</h1>
-  <p>GitHub account <strong>@%s</strong> is now linked.</p>
+  <p>GitHub account <strong>@%s</strong> (%s) is now linked.</p>
   <p>You can close this tab and return to your terminal.</p>
 </body>
-</html>`, html.EscapeString(user.GitHubLogin))
+</html>`, html.EscapeString(user.GitHubLogin), html.EscapeString(user.Role))
 }
 
 // POST /api/v1/auth/github-token
-// Links a GitHub account directly using a GitHub Personal Access Token verified against GitHub's /user API.
 func (s *Server) handleAuthGitHubToken(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -310,9 +344,16 @@ func (s *Server) handleAuthGitHubToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, err := s.store.UpsertGitHubUser(ghUser.ID, ghUser.Login, ghUser.Name, ghUser.Email, ghUser.AvatarURL)
+	user, err := s.store.UpsertGitHubUser(
+		ghUser.ID, ghUser.Login, ghUser.Name, ghUser.Email, ghUser.AvatarURL,
+		s.isBootstrapAdmin(ghUser.Login),
+	)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to save user")
+		return
+	}
+	if user.Disabled {
+		writeError(w, http.StatusForbidden, "this account has been disabled by an administrator")
 		return
 	}
 
@@ -374,7 +415,7 @@ type DomainVerificationStatus struct {
 	Message         string `json:"message,omitempty"`
 }
 
-// GET /api/v1/domains
+// GET /api/v1/domains (user's own domains only)
 func (s *Server) handleDomains(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -395,7 +436,7 @@ func (s *Server) handleDomains(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"domains": domains})
 }
 
-// POST /api/v1/domains/verify
+// POST /api/v1/domains/verify (user's own domains only)
 func (s *Server) handleDomainsVerify(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -458,7 +499,7 @@ func (s *Server) handleDomainsVerify(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// DELETE /api/v1/domains/{domain}
+// DELETE /api/v1/domains/{domain} (user's own domain only)
 func (s *Server) handleDomainItem(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodDelete {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -488,6 +529,233 @@ func (s *Server) handleDomainItem(w http.ResponseWriter, r *http.Request) {
 	}
 	s.registry.RemoveDomain(domain)
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": domain})
+}
+
+// GET /api/v1/tunnels (user's own active tunnels only)
+func (s *Server) handleUserTunnels(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	user, _, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"tunnels": s.registry.ListByUser(user.ID),
+	})
+}
+
+// DELETE /api/v1/tunnels/{id} (disconnects user's own active tunnel only)
+func (s *Server) handleUserTunnelItem(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	user, _, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	tunnelID := strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/api/v1/tunnels/"))
+	if tunnelID == "" {
+		writeError(w, http.StatusBadRequest, "missing tunnel id")
+		return
+	}
+	err := s.registry.DisconnectByUser(user.ID, tunnelID)
+	if errors.Is(err, ErrTunnelNotFound) {
+		writeError(w, http.StatusNotFound, "tunnel not found")
+		return
+	}
+	if errors.Is(err, ErrTunnelForbidden) {
+		writeError(w, http.StatusForbidden, "cannot manage another user's tunnel")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"disconnected": tunnelID})
+}
+
+// =============================================================================
+// Admin-only handlers (strictly require RoleAdmin)
+// =============================================================================
+
+// GET /api/v1/admin/users
+func (s *Server) handleAdminUsers(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	users, err := s.store.ListUsers()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list users")
+		return
+	}
+	if users == nil {
+		users = []store.User{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"users": users})
+}
+
+// PUT /api/v1/admin/users/{id}/role
+// PUT /api/v1/admin/users/{id}/disabled
+func (s *Server) handleAdminUserItem(w http.ResponseWriter, r *http.Request) {
+	adminUser, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	if r.Method != http.MethodPut {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	rest := strings.TrimPrefix(r.URL.Path, "/api/v1/admin/users/")
+	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	if len(parts) != 2 || parts[0] == "" {
+		writeError(w, http.StatusNotFound, "unknown admin user action")
+		return
+	}
+	targetUserID, action := parts[0], parts[1]
+
+	switch action {
+	case "role":
+		var req struct {
+			Role string `json:"role"`
+		}
+		if err := decodeJSON(r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if targetUserID == adminUser.ID && strings.EqualFold(strings.TrimSpace(req.Role), store.RoleUser) {
+			writeError(w, http.StatusBadRequest, "administrators cannot demote themselves")
+			return
+		}
+		updated, err := s.store.SetUserRole(targetUserID, req.Role)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "user not found")
+			return
+		}
+		if errors.Is(err, store.ErrInvalidRole) {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to update user role")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"user": updated})
+
+	case "disabled":
+		var req struct {
+			Disabled bool `json:"disabled"`
+		}
+		if err := decodeJSON(r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if targetUserID == adminUser.ID && req.Disabled {
+			writeError(w, http.StatusBadRequest, "administrators cannot disable themselves")
+			return
+		}
+		updated, err := s.store.SetUserDisabled(targetUserID, req.Disabled)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "user not found")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to update user status")
+			return
+		}
+		if req.Disabled {
+			s.registry.DisconnectAllForUser(targetUserID)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"user": updated})
+
+	default:
+		writeError(w, http.StatusNotFound, "unknown admin user action")
+	}
+}
+
+// GET /api/v1/admin/domains
+func (s *Server) handleAdminDomains(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	domains, err := s.store.ListAllDomains()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list domains")
+		return
+	}
+	if domains == nil {
+		domains = []store.DomainRecord{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"domains": domains})
+}
+
+// DELETE /api/v1/admin/domains/{domain}
+func (s *Server) handleAdminDomainItem(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	domain := tunnelfile.NormalizeDomain(strings.TrimPrefix(r.URL.Path, "/api/v1/admin/domains/"))
+	if err := tunnelfile.ValidateDomain(domain); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	err := s.store.AdminDeleteDomain(domain)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "domain not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to delete domain")
+		return
+	}
+	s.registry.RemoveDomain(domain)
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": domain})
+}
+
+// GET /api/v1/admin/tunnels
+func (s *Server) handleAdminTunnels(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"tunnels": s.registry.ListAll(),
+	})
+}
+
+// DELETE /api/v1/admin/tunnels/{id}
+func (s *Server) handleAdminTunnelItem(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	tunnelID := strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/api/v1/admin/tunnels/"))
+	if tunnelID == "" {
+		writeError(w, http.StatusBadRequest, "missing tunnel id")
+		return
+	}
+	if err := s.registry.DisconnectAdmin(tunnelID); errors.Is(err, ErrTunnelNotFound) {
+		writeError(w, http.StatusNotFound, "tunnel not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"disconnected": tunnelID})
 }
 
 // verifyOrChallengeDomain checks bbolt first; if not yet verified, it checks DNS CNAME and persists verification on match.
@@ -563,7 +831,6 @@ func (s *Server) verifyOrChallengeDomain(ctx context.Context, userID, domain str
 }
 
 // GET /api/v1/tunnel/connect
-// Authenticates the user, enforces verified ownership (checking CNAME if needed), and upgrades the HTTP connection into a yamux session.
 func (s *Server) handleTunnelConnect(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -633,7 +900,6 @@ func (s *Server) handleTunnelConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Send HTTP 101 Switching Protocols before starting yamux framing.
 	resp := fmt.Sprintf("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: %s\r\n\r\n", tunnel.UpgradeProtocol)
 	if _, err := rw.WriteString(resp); err != nil {
 		_ = conn.Close()
@@ -650,7 +916,6 @@ func (s *Server) handleTunnelConnect(w http.ResponseWriter, r *http.Request) {
 	ymCfg.KeepAliveInterval = 20 * time.Second
 	ymCfg.LogOutput = io.Discard
 
-	// Server acts as yamux Client so it can OpenStream() toward the tunnel client when public HTTP requests arrive.
 	session, err := yamux.Client(bconn, ymCfg)
 	if err != nil {
 		s.logger.Printf("yamux init failed: %v", err)
@@ -659,7 +924,7 @@ func (s *Server) handleTunnelConnect(w http.ResponseWriter, r *http.Request) {
 	}
 
 	active := s.registry.Register(user.ID, user.GitHubLogin, domains, session)
-	s.logger.Printf("tunnel connected: user=@%s domains=%v id=%s", user.GitHubLogin, domains, active.ID)
+	s.logger.Printf("tunnel connected: user=@%s role=%s domains=%v id=%s", user.GitHubLogin, user.Role, domains, active.ID)
 
 	<-session.CloseChan()
 	s.registry.Unregister(active)
@@ -678,11 +943,27 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (*store.Us
 		return nil, "", false
 	}
 	user, err := s.store.AuthenticateToken(rawToken)
+	if errors.Is(err, store.ErrUserDisabled) {
+		writeError(w, http.StatusForbidden, "account is disabled by an administrator")
+		return nil, "", false
+	}
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, "invalid or revoked token")
 		return nil, "", false
 	}
 	return user, rawToken, true
+}
+
+func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) (*store.User, bool) {
+	user, _, ok := s.authenticate(w, r)
+	if !ok {
+		return nil, false
+	}
+	if !user.IsAdmin() {
+		writeError(w, http.StatusForbidden, "administrator privileges required")
+		return nil, false
+	}
+	return user, true
 }
 
 func (s *Server) resolveControlBaseURL(r *http.Request) string {

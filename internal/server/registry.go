@@ -2,15 +2,31 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"sort"
 	"sync"
 	"time"
 
 	"github.com/hashicorp/yamux"
 	"github.com/tuna2134/FreeTunnel/internal/tunnel"
 )
+
+var (
+	ErrTunnelNotFound  = errors.New("tunnel not found")
+	ErrTunnelForbidden = errors.New("tunnel belongs to another user")
+)
+
+// TunnelInfo is a public-safe snapshot of an active tunnel session.
+type TunnelInfo struct {
+	ID          string    `json:"id"`
+	UserID      string    `json:"user_id"`
+	GitHubLogin string    `json:"github_login"`
+	Domains     []string  `json:"domains"`
+	ConnectedAt time.Time `json:"connected_at"`
+}
 
 // ActiveTunnel represents a live multiplexed tunnel session serving one or more verified domains.
 type ActiveTunnel struct {
@@ -23,6 +39,17 @@ type ActiveTunnel struct {
 	ConnectedAt time.Time
 }
 
+// Info returns a snapshot of this tunnel's metadata.
+func (t *ActiveTunnel) Info() TunnelInfo {
+	return TunnelInfo{
+		ID:          t.ID,
+		UserID:      t.UserID,
+		GitHubLogin: t.GitHubLogin,
+		Domains:     append([]string(nil), t.Domains...),
+		ConnectedAt: t.ConnectedAt,
+	}
+}
+
 // Close closes idle pooled connections and the underlying yamux session.
 func (t *ActiveTunnel) Close() {
 	if t.Transport != nil {
@@ -33,10 +60,11 @@ func (t *ActiveTunnel) Close() {
 	}
 }
 
-// Registry maps normalized domain names to their currently active tunnel session.
+// Registry maps normalized domain names and tunnel IDs to their currently active tunnel sessions.
 type Registry struct {
 	mu      sync.RWMutex
 	byHost  map[string]*ActiveTunnel
+	byID    map[string]*ActiveTunnel
 	counter uint64
 }
 
@@ -44,6 +72,7 @@ type Registry struct {
 func NewRegistry() *Registry {
 	return &Registry{
 		byHost: make(map[string]*ActiveTunnel),
+		byID:   make(map[string]*ActiveTunnel),
 	}
 }
 
@@ -86,6 +115,7 @@ func (r *Registry) Register(userID, githubLogin string, domains []string, sessio
 		ConnectedAt: time.Now().UTC(),
 	}
 
+	r.byID[id] = at
 	for _, d := range domains {
 		r.byHost[d] = at
 	}
@@ -93,12 +123,13 @@ func (r *Registry) Register(userID, githubLogin string, domains []string, sessio
 	return at
 }
 
-// Unregister removes domains owned by at (without disturbing newer sessions that replaced it).
+// Unregister removes domains and ID owned by at (without disturbing newer sessions that replaced a host).
 func (r *Registry) Unregister(at *ActiveTunnel) {
 	if at == nil {
 		return
 	}
 	r.mu.Lock()
+	delete(r.byID, at.ID)
 	for _, d := range at.Domains {
 		if current, ok := r.byHost[d]; ok && current == at {
 			delete(r.byHost, d)
@@ -108,7 +139,7 @@ func (r *Registry) Unregister(at *ActiveTunnel) {
 	at.Close()
 }
 
-// RemoveDomain detaches a single domain from the registry (e.g. when the user deletes a domain).
+// RemoveDomain detaches a single domain from the registry (e.g. when a domain is deleted).
 func (r *Registry) RemoveDomain(domain string) {
 	r.mu.Lock()
 	delete(r.byHost, domain)
@@ -124,4 +155,83 @@ func (r *Registry) Lookup(domain string) (*ActiveTunnel, bool) {
 		return nil, false
 	}
 	return at, true
+}
+
+// ListByUser returns active tunnels owned strictly by userID.
+func (r *Registry) ListByUser(userID string) []TunnelInfo {
+	r.mu.RLock()
+	out := make([]TunnelInfo, 0)
+	for _, at := range r.byID {
+		if at != nil && !at.Session.IsClosed() && at.UserID == userID {
+			out = append(out, at.Info())
+		}
+	}
+	r.mu.RUnlock()
+	sortTunnels(out)
+	return out
+}
+
+// ListAll returns all active tunnels across all users (admin operation).
+func (r *Registry) ListAll() []TunnelInfo {
+	r.mu.RLock()
+	out := make([]TunnelInfo, 0, len(r.byID))
+	for _, at := range r.byID {
+		if at != nil && !at.Session.IsClosed() {
+			out = append(out, at.Info())
+		}
+	}
+	r.mu.RUnlock()
+	sortTunnels(out)
+	return out
+}
+
+// DisconnectByUser disconnects a tunnel only if it is owned by userID.
+func (r *Registry) DisconnectByUser(userID, tunnelID string) error {
+	r.mu.RLock()
+	at, ok := r.byID[tunnelID]
+	r.mu.RUnlock()
+	if !ok || at == nil {
+		return ErrTunnelNotFound
+	}
+	if at.UserID != userID {
+		return ErrTunnelForbidden
+	}
+	r.Unregister(at)
+	return nil
+}
+
+// DisconnectAdmin forcibly disconnects any tunnel by ID (admin operation).
+func (r *Registry) DisconnectAdmin(tunnelID string) error {
+	r.mu.RLock()
+	at, ok := r.byID[tunnelID]
+	r.mu.RUnlock()
+	if !ok || at == nil {
+		return ErrTunnelNotFound
+	}
+	r.Unregister(at)
+	return nil
+}
+
+// DisconnectAllForUser disconnects all active tunnels belonging to userID (e.g. when disabled by admin).
+func (r *Registry) DisconnectAllForUser(userID string) {
+	r.mu.RLock()
+	var targets []*ActiveTunnel
+	for _, at := range r.byID {
+		if at != nil && at.UserID == userID {
+			targets = append(targets, at)
+		}
+	}
+	r.mu.RUnlock()
+	for _, at := range targets {
+		r.Unregister(at)
+	}
+}
+
+func sortTunnels(list []TunnelInfo) {
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].ConnectedAt.Equal(list[j].ConnectedAt) {
+			return list[i].ID < list[j].ID
+		}
+		return list[i].ConnectedAt.Before(list[j].ConnectedAt)
+	})
 }

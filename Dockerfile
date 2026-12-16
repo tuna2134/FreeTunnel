@@ -11,7 +11,7 @@ RUN go mod download
 
 COPY . .
 
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/free-tunnel ./cmd/free-tunnel
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/free-tunnel-admin ./cmd/free-tunnel-admin
 
 FROM alpine:3.21
 
@@ -20,7 +20,7 @@ RUN apk add --no-cache ca-certificates tzdata \
     && mkdir -p /data/certs \
     && chown -R freetunnel:freetunnel /data
 
-COPY --from=builder /out/free-tunnel /usr/local/bin/free-tunnel
+COPY --from=builder /out/free-tunnel-admin /usr/local/bin/free-tunnel-admin
 
 USER freetunnel
 WORKDIR /data
@@ -29,5 +29,5 @@ VOLUME ["/data"]
 
 EXPOSE 4040 8080 8443
 
-ENTRYPOINT ["/usr/local/bin/free-tunnel"]
+ENTRYPOINT ["/usr/local/bin/free-tunnel-admin"]
 CMD ["server", "--db", "/data/free-tunnel.db", "--control-addr", ":4040", "--http-addr", ":8080", "--https-addr", ":8443", "--self-signed"]

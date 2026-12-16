@@ -17,6 +17,7 @@ type Config struct {
 	UserID      string `json:"user_id,omitempty"`
 	GitHubID    int64  `json:"github_id,omitempty"`
 	GitHubLogin string `json:"github_login,omitempty"`
+	Role        string `json:"role,omitempty"`
 }
 
 // ConfigPath returns the path to the CLI config file.

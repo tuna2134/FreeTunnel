@@ -1,5 +1,6 @@
-# Compiled binary
+# Compiled binaries
 /free-tunnel
+/free-tunnel-admin
 
 # Local runtime state & bbolt databases
 *.db

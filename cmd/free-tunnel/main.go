@@ -3,10 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
-	"errors"
 	"fmt"
-	"log"
-	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -18,11 +15,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/tuna2134/FreeTunnel/internal/auth"
 	"github.com/tuna2134/FreeTunnel/internal/client"
-	"github.com/tuna2134/FreeTunnel/internal/dns"
 	"github.com/tuna2134/FreeTunnel/internal/server"
-	"github.com/tuna2134/FreeTunnel/internal/store"
 	"github.com/tuna2134/FreeTunnel/internal/tunnelfile"
 )
 
@@ -39,7 +33,7 @@ func newRootCmd() *cobra.Command {
 
 	rootCmd := &cobra.Command{
 		Use:           "free-tunnel",
-		Short:         "FreeTunnel — expose local HTTP(S) servers via TunnelFile with CNAME domain verification and GitHub auth",
+		Short:         "FreeTunnel User CLI — manage your own HTTP(S) tunnels and domains via TunnelFile",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
@@ -48,11 +42,11 @@ func newRootCmd() *cobra.Command {
 
 	rootCmd.AddCommand(
 		newUpCmd(&serverURL),
+		newTunnelsCmd(&serverURL),
+		newDomainsCmd(&serverURL),
 		newLoginCmd(&serverURL),
 		newLogoutCmd(&serverURL),
 		newWhoAmICmd(&serverURL),
-		newDomainsCmd(&serverURL),
-		newServerCmd(),
 	)
 
 	return rootCmd
@@ -81,7 +75,7 @@ func newUpCmd(serverURL *string) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "up",
-		Short: "Start tunnels defined in TunnelFile (verifies domain ownership via CNAME if needed)",
+		Short: "Start your tunnels defined in TunnelFile (verifies domain ownership via CNAME if needed)",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			path, err := tunnelfile.ResolvePath(filePath)
 			if err != nil {
@@ -112,12 +106,10 @@ func newUpCmd(serverURL *string) *cobra.Command {
 			domains := tf.Domains()
 			fmt.Printf("Loaded %s (%d domain(s))\n", path, len(domains))
 
-			// Step 1: Ensure every domain in TunnelFile is verified (via bbolt or live CNAME lookup).
 			if err := ensureDomainsVerified(ctx, cl, domains, noWait, verifyInterval); err != nil {
 				return err
 			}
 
-			// Step 2: Establish multiplexed tunnel connection.
 			for {
 				err := cl.ConnectAndServe(ctx, tf, func() {
 					fmt.Println("\nFreeTunnel is live:")
@@ -217,6 +209,64 @@ func printCNAMEInstructions(items []server.DomainVerificationStatus) {
 	fmt.Println()
 }
 
+func newTunnelsCmd(serverURL *string) *cobra.Command {
+	tunnelsCmd := &cobra.Command{
+		Use:   "tunnels",
+		Short: "Inspect and stop your own active tunnels",
+	}
+
+	tunnelsCmd.AddCommand(
+		&cobra.Command{
+			Use:   "list",
+			Short: "List your currently active tunnels",
+			RunE: func(cmd *cobra.Command, args []string) error {
+				cl, _, err := resolveClient(*serverURL)
+				if err != nil {
+					return err
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				list, err := cl.ListMyTunnels(ctx)
+				if err != nil {
+					return err
+				}
+				if len(list) == 0 {
+					fmt.Println("No active tunnels.")
+					return nil
+				}
+				tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+				_, _ = fmt.Fprintln(tw, "ID\tDOMAINS\tCONNECTED AT")
+				for _, t := range list {
+					_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\n",
+						t.ID, strings.Join(t.Domains, ","), t.ConnectedAt.Format(time.RFC3339))
+				}
+				_ = tw.Flush()
+				return nil
+			},
+		},
+		&cobra.Command{
+			Use:   "stop <tunnel-id>",
+			Short: "Disconnect one of your active tunnels",
+			Args:  cobra.ExactArgs(1),
+			RunE: func(cmd *cobra.Command, args []string) error {
+				cl, _, err := resolveClient(*serverURL)
+				if err != nil {
+					return err
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				if err := cl.DisconnectMyTunnel(ctx, args[0]); err != nil {
+					return err
+				}
+				fmt.Printf("Disconnected tunnel %s.\n", args[0])
+				return nil
+			},
+		},
+	)
+
+	return tunnelsCmd
+}
+
 func newLoginCmd(serverURL *string) *cobra.Command {
 	var (
 		githubToken string
@@ -264,12 +314,13 @@ func newLoginCmd(serverURL *string) *cobra.Command {
 				cfg.UserID = res.User.ID
 				cfg.GitHubID = res.User.GitHubID
 				cfg.GitHubLogin = res.User.GitHubLogin
+				cfg.Role = res.User.Role
 			}
 			if err := client.SaveConfig(cfg); err != nil {
 				return err
 			}
 
-			fmt.Printf("Logged in as GitHub user @%s (id=%d).\n", cfg.GitHubLogin, cfg.GitHubID)
+			fmt.Printf("Logged in as GitHub user @%s (id=%d, role=%s).\n", cfg.GitHubLogin, cfg.GitHubID, cfg.Role)
 			return nil
 		},
 	}
@@ -298,6 +349,7 @@ func newLogoutCmd(serverURL *string) *cobra.Command {
 			cfg.UserID = ""
 			cfg.GitHubID = 0
 			cfg.GitHubLogin = ""
+			cfg.Role = ""
 			if err := client.SaveConfig(cfg); err != nil {
 				return err
 			}
@@ -310,7 +362,7 @@ func newLogoutCmd(serverURL *string) *cobra.Command {
 func newWhoAmICmd(serverURL *string) *cobra.Command {
 	return &cobra.Command{
 		Use:   "whoami",
-		Short: "Show the currently linked GitHub account",
+		Short: "Show your linked GitHub account and role",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cl, _, err := resolveClient(*serverURL)
 			if err != nil {
@@ -325,6 +377,7 @@ func newWhoAmICmd(serverURL *string) *cobra.Command {
 			fmt.Printf("Server:   %s\n", cl.ServerURL)
 			fmt.Printf("User ID:  %s\n", user.ID)
 			fmt.Printf("GitHub:   @%s (ID: %d)\n", user.GitHubLogin, user.GitHubID)
+			fmt.Printf("Role:     %s\n", user.Role)
 			if user.Email != "" {
 				fmt.Printf("Email:    %s\n", user.Email)
 			}
@@ -336,7 +389,7 @@ func newWhoAmICmd(serverURL *string) *cobra.Command {
 func newDomainsCmd(serverURL *string) *cobra.Command {
 	domainsCmd := &cobra.Command{
 		Use:   "domains",
-		Short: "Manage verified domains linked to your account",
+		Short: "Manage your own verified domains",
 	}
 
 	domainsCmd.AddCommand(
@@ -403,7 +456,7 @@ func newDomainsCmd(serverURL *string) *cobra.Command {
 		},
 		&cobra.Command{
 			Use:   "remove <domain>",
-			Short: "Remove a verified domain from your account",
+			Short: "Remove one of your verified domains",
 			Args:  cobra.ExactArgs(1),
 			RunE: func(cmd *cobra.Command, args []string) error {
 				cl, _, err := resolveClient(*serverURL)
@@ -422,168 +475,6 @@ func newDomainsCmd(serverURL *string) *cobra.Command {
 	)
 
 	return domainsCmd
-}
-
-func newServerCmd() *cobra.Command {
-	var (
-		dbPath             string
-		controlAddr        string
-		controlBaseURL     string
-		httpAddr           string
-		httpsAddr          string
-		verifyBaseDomain   string
-		githubClientID     string
-		githubClientSecret string
-		autoCert           bool
-		autoCertDir        string
-		autoCertEmail      string
-		selfSigned         bool
-		tlsCert            string
-		tlsKey             string
-	)
-
-	cmd := &cobra.Command{
-		Use:   "server",
-		Short: "Run the FreeTunnel server (bbolt store, GitHub auth, CNAME verification, HTTP/HTTPS reverse proxy)",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if githubClientID == "" {
-				githubClientID = os.Getenv("GITHUB_CLIENT_ID")
-			}
-			if githubClientSecret == "" {
-				githubClientSecret = os.Getenv("GITHUB_CLIENT_SECRET")
-			}
-
-			st, err := store.Open(dbPath)
-			if err != nil {
-				return err
-			}
-			defer st.Close()
-
-			ghClient := auth.NewGitHubClient(githubClientID, githubClientSecret)
-			verifier := dns.NewVerifier(dns.NewNetResolver())
-			logger := log.New(os.Stdout, "[free-tunnel] ", log.LstdFlags)
-
-			srv := server.New(server.Config{
-				ControlBaseURL:   controlBaseURL,
-				VerifyBaseDomain: verifyBaseDomain,
-				Logger:           logger,
-			}, st, ghClient, verifier)
-
-			var (
-				tlsCfg          *tls.Config
-				acmeHTTPHandler http.Handler
-			)
-			if httpsAddr != "" {
-				tlsCfg, acmeHTTPHandler, err = server.BuildTLSConfig(server.TLSOptions{
-					AutoCert:     autoCert,
-					AutoCertDir:  autoCertDir,
-					AutoCertMail: autoCertEmail,
-					CertFile:     tlsCert,
-					KeyFile:      tlsKey,
-					SelfSigned:   selfSigned,
-				}, st)
-				if err != nil {
-					return err
-				}
-			}
-
-			controlHTTP := &http.Server{
-				Addr:              controlAddr,
-				Handler:           srv.ControlHandler(),
-				ReadHeaderTimeout: 15 * time.Second,
-			}
-
-			var publicHandler http.Handler = srv.ProxyHandler()
-			if acmeHTTPHandler != nil {
-				baseProxy := publicHandler
-				publicHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if strings.HasPrefix(r.URL.Path, "/.well-known/acme-challenge/") {
-						acmeHTTPHandler.ServeHTTP(w, r)
-						return
-					}
-					baseProxy.ServeHTTP(w, r)
-				})
-			}
-
-			publicHTTP := &http.Server{
-				Addr:              httpAddr,
-				Handler:           publicHandler,
-				ReadHeaderTimeout: 15 * time.Second,
-			}
-
-			var publicHTTPS *http.Server
-			if httpsAddr != "" {
-				publicHTTPS = &http.Server{
-					Addr:              httpsAddr,
-					Handler:           srv.ProxyHandler(),
-					TLSConfig:         tlsCfg,
-					ReadHeaderTimeout: 15 * time.Second,
-				}
-			}
-
-			errCh := make(chan error, 3)
-			go func() {
-				logger.Printf("control API listening on %s (bbolt=%s, verify_base=%s)", controlAddr, dbPath, verifyBaseDomain)
-				if err := controlHTTP.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-					errCh <- fmt.Errorf("control server: %w", err)
-				}
-			}()
-			if httpAddr != "" {
-				go func() {
-					logger.Printf("public HTTP proxy listening on %s", httpAddr)
-					if err := publicHTTP.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-						errCh <- fmt.Errorf("public HTTP server: %w", err)
-					}
-				}()
-			}
-			if publicHTTPS != nil {
-				go func() {
-					logger.Printf("public HTTPS proxy listening on %s", httpsAddr)
-					if err := publicHTTPS.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
-						errCh <- fmt.Errorf("public HTTPS server: %w", err)
-					}
-				}()
-			}
-
-			sigCh := make(chan os.Signal, 1)
-			signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-
-			select {
-			case err := <-errCh:
-				return err
-			case sig := <-sigCh:
-				logger.Printf("received %s, shutting down...", sig)
-			}
-
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			_ = controlHTTP.Shutdown(shutdownCtx)
-			if httpAddr != "" {
-				_ = publicHTTP.Shutdown(shutdownCtx)
-			}
-			if publicHTTPS != nil {
-				_ = publicHTTPS.Shutdown(shutdownCtx)
-			}
-			return nil
-		},
-	}
-
-	cmd.Flags().StringVar(&dbPath, "db", "free-tunnel.db", "Path to bbolt database file")
-	cmd.Flags().StringVar(&controlAddr, "control-addr", ":4040", "Listen address for control API and tunnel connections")
-	cmd.Flags().StringVar(&controlBaseURL, "control-url", "", "External control API URL for GitHub OAuth callbacks (e.g. https://control.example.com)")
-	cmd.Flags().StringVar(&httpAddr, "http-addr", ":8080", "Listen address for public HTTP proxy")
-	cmd.Flags().StringVar(&httpsAddr, "https-addr", "", "Optional listen address for public HTTPS proxy (e.g. :8443 or :443)")
-	cmd.Flags().StringVar(&verifyBaseDomain, "verify-domain", "freetunnel.local", "Base domain used for CNAME verification targets (<token>.verify.<verify-domain>)")
-	cmd.Flags().StringVar(&githubClientID, "github-client-id", "", "GitHub OAuth App Client ID (or GITHUB_CLIENT_ID env var)")
-	cmd.Flags().StringVar(&githubClientSecret, "github-client-secret", "", "GitHub OAuth App Client Secret (or GITHUB_CLIENT_SECRET env var)")
-	cmd.Flags().BoolVar(&autoCert, "autocert", false, "Enable automatic Let's Encrypt TLS certificates for verified domains")
-	cmd.Flags().StringVar(&autoCertDir, "autocert-dir", "./freetunnel-certs", "Directory to cache Let's Encrypt certificates")
-	cmd.Flags().StringVar(&autoCertEmail, "autocert-email", "", "Contact email for Let's Encrypt ACME registration")
-	cmd.Flags().BoolVar(&selfSigned, "self-signed", false, "Generate dynamic self-signed TLS certificates for HTTPS testing")
-	cmd.Flags().StringVar(&tlsCert, "tls-cert", "", "Path to custom TLS certificate file")
-	cmd.Flags().StringVar(&tlsKey, "tls-key", "", "Path to custom TLS private key file")
-
-	return cmd
 }
 
 func tryOpenBrowser(targetURL string) error {

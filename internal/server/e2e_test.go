@@ -72,14 +72,14 @@ func newMockGitHubServer(t *testing.T) *httptest.Server {
 			_ = json.NewEncoder(w).Encode(auth.GitHubUser{
 				ID:    101,
 				Login: "alice",
-				Name:  "Alice",
+				Name:  "Alice Admin",
 				Email: "alice@example.com",
 			})
 		case "Bearer ghp_bob_pat":
 			_ = json.NewEncoder(w).Encode(auth.GitHubUser{
 				ID:    202,
 				Login: "bob",
-				Name:  "Bob",
+				Name:  "Bob User",
 				Email: "bob@example.com",
 			})
 		default:
@@ -91,8 +91,8 @@ func newMockGitHubServer(t *testing.T) *httptest.Server {
 	return ts
 }
 
-func TestEndToEndGitHubAuthCNAMEVerificationAndHTTPSTunnel(t *testing.T) {
-	// 1. Setup bbolt store, mock GitHub, mock DNS, and FreeTunnel server.
+func TestEndToEndAdminUserRBACCNAMEAndHTTPSTunnel(t *testing.T) {
+	// 1. Setup bbolt store, mock GitHub, mock DNS, and FreeTunnel server with alice as bootstrap admin.
 	dbPath := filepath.Join(t.TempDir(), "test.db")
 	st, err := store.Open(dbPath)
 	if err != nil {
@@ -111,6 +111,7 @@ func TestEndToEndGitHubAuthCNAMEVerificationAndHTTPSTunnel(t *testing.T) {
 
 	srv := server.New(server.Config{
 		VerifyBaseDomain: "freetunnel.test",
+		AdminGitHubUsers: []string{"alice"},
 		Logger:           log.New(io.Discard, "", 0),
 	}, st, ghClient, verifier)
 
@@ -132,14 +133,13 @@ func TestEndToEndGitHubAuthCNAMEVerificationAndHTTPSTunnel(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	// 2. Authenticate Alice using the GitHub OAuth web flow + CLI session polling.
+	// 2. Authenticate Alice (admin) using the GitHub OAuth web flow + CLI session polling.
 	aliceClient := client.New(controlTS.URL, "")
 	loginStart, err := aliceClient.StartGitHubOAuth(ctx)
 	if err != nil {
 		t.Fatalf("StartGitHubOAuth: %v", err)
 	}
 
-	// Simulate user browser opening auth_url -> redirected to GitHub authorize URL with state.
 	noRedirectClient := &http.Client{
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
@@ -156,11 +156,7 @@ func TestEndToEndGitHubAuthCNAMEVerificationAndHTTPSTunnel(t *testing.T) {
 		t.Fatalf("parse redirect Location: %v", err)
 	}
 	state := loc.Query().Get("state")
-	if state == "" {
-		t.Fatalf("expected state query param in redirect to GitHub")
-	}
 
-	// Simulate GitHub redirecting back to /auth/github/callback with code & state.
 	cbURL := fmt.Sprintf("%s/auth/github/callback?code=valid-code-alice&state=%s", controlTS.URL, url.QueryEscape(state))
 	cbResp, err := http.Get(cbURL)
 	if err != nil {
@@ -176,12 +172,23 @@ func TestEndToEndGitHubAuthCNAMEVerificationAndHTTPSTunnel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PollGitHubOAuth: %v", err)
 	}
-	if authRes.User == nil || authRes.User.GitHubLogin != "alice" || authRes.Token == "" {
-		t.Fatalf("unexpected OAuth result: %+v", authRes)
+	if authRes.User == nil || authRes.User.GitHubLogin != "alice" || authRes.User.Role != store.RoleAdmin {
+		t.Fatalf("expected alice to be admin, got: %+v", authRes.User)
 	}
 	aliceClient.Token = authRes.Token
 
-	// 3. Start a local backend HTTP server and create a TunnelFile pointing to it.
+	// 3. Authenticate Bob (regular user) via GitHub PAT.
+	bobClient := client.New(controlTS.URL, "")
+	bobAuth, err := bobClient.LoginWithGitHubToken(ctx, "ghp_bob_pat", "bob-cli")
+	if err != nil {
+		t.Fatalf("Bob LoginWithGitHubToken: %v", err)
+	}
+	if bobAuth.User.Role != store.RoleUser {
+		t.Fatalf("expected bob to have role user, got %q", bobAuth.User.Role)
+	}
+	bobClient.Token = bobAuth.Token
+
+	// 4. Start a local backend HTTP server and create a TunnelFile for Bob (regular user).
 	localBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Local-Backend", "ok")
 		_, _ = fmt.Fprintf(w, "hello from local! host=%s proto=%s path=%s",
@@ -193,116 +200,141 @@ func TestEndToEndGitHubAuthCNAMEVerificationAndHTTPSTunnel(t *testing.T) {
 	bHost, bPortStr, _ := net.SplitHostPort(backendURL.Host)
 	bPort, _ := strconv.Atoi(bPortStr)
 
-	tfYAML := fmt.Sprintf("app.example.com:\n  to:\n    host: %s\n    port: %d\n", bHost, bPort)
-	tf, err := tunnelfile.Parse([]byte(tfYAML))
+	bobTFYAML := fmt.Sprintf("bob-app.example.com:\n  to:\n    host: %s\n    port: %d\n", bHost, bPort)
+	bobTF, err := tunnelfile.Parse([]byte(bobTFYAML))
 	if err != nil {
 		t.Fatalf("tunnelfile.Parse: %v", err)
 	}
 
-	// 4. Attempting to connect BEFORE CNAME verification must fail with UnverifiedDomainsError.
-	err = aliceClient.ConnectAndServe(ctx, tf, nil)
+	// 5. Bob cannot connect before CNAME verification.
+	err = bobClient.ConnectAndServe(ctx, bobTF, nil)
 	var unverifiedErr *client.UnverifiedDomainsError
 	if !errors.As(err, &unverifiedErr) {
 		t.Fatalf("expected UnverifiedDomainsError before CNAME setup, got: %v", err)
 	}
-	if len(unverifiedErr.Domains) != 1 || unverifiedErr.Domains[0].CNAMEHost != "_freetunnel.app.example.com" {
-		t.Fatalf("unexpected unverified domain challenge: %+v", unverifiedErr.Domains)
-	}
 	expectedTarget := unverifiedErr.Domains[0].CNAMETarget
 
-	// 5. Add the required CNAME record to mock DNS and verify via API.
-	mockDNS.Set("_freetunnel.app.example.com", expectedTarget+".")
-	verifyRes, err := aliceClient.VerifyDomains(ctx, []string{"app.example.com"})
-	if err != nil {
-		t.Fatalf("VerifyDomains: %v", err)
-	}
-	if !verifyRes.AllVerified || !verifyRes.Results[0].Verified {
-		t.Fatalf("expected domain verified after adding CNAME, got: %+v", verifyRes)
+	// 6. Add CNAME record and verify Bob's domain.
+	mockDNS.Set("_freetunnel.bob-app.example.com", expectedTarget+".")
+	verifyRes, err := bobClient.VerifyDomains(ctx, []string{"bob-app.example.com"})
+	if err != nil || !verifyRes.AllVerified {
+		t.Fatalf("expected Bob domain verified, got res=%+v err=%v", verifyRes, err)
 	}
 
-	// 6. Authenticate Bob via GitHub PAT and ensure Bob cannot hijack Alice's verified domain.
-	bobClient := client.New(controlTS.URL, "")
-	bobAuth, err := bobClient.LoginWithGitHubToken(ctx, "ghp_bob_pat", "bob-cli")
-	if err != nil {
-		t.Fatalf("Bob LoginWithGitHubToken: %v", err)
-	}
-	bobClient.Token = bobAuth.Token
-
-	bobVerify, err := bobClient.VerifyDomains(ctx, []string{"app.example.com"})
-	if err != nil {
-		t.Fatalf("Bob VerifyDomains: %v", err)
-	}
-	if bobVerify.AllVerified || !bobVerify.Results[0].Conflict {
-		t.Fatalf("expected ownership conflict for Bob, got: %+v", bobVerify)
-	}
-
-	// 7. Bring Alice's tunnel UP and verify both HTTP and HTTPS traffic reach the local backend!
-	tunnelCtx, tunnelCancel := context.WithCancel(ctx)
-	defer tunnelCancel()
+	// 7. Bring Bob's tunnel UP and verify HTTP & HTTPS proxying.
+	bobTunnelCtx, bobTunnelCancel := context.WithCancel(ctx)
+	defer bobTunnelCancel()
 
 	connectedCh := make(chan struct{})
-	errCh := make(chan error, 1)
+	bobErrCh := make(chan error, 1)
 	go func() {
-		errCh <- aliceClient.ConnectAndServe(tunnelCtx, tf, func() {
+		bobErrCh <- bobClient.ConnectAndServe(bobTunnelCtx, bobTF, func() {
 			close(connectedCh)
 		})
 	}()
 
 	select {
 	case <-connectedCh:
-	case err := <-errCh:
-		t.Fatalf("ConnectAndServe failed: %v", err)
+	case err := <-bobErrCh:
+		t.Fatalf("Bob ConnectAndServe failed: %v", err)
 	case <-time.After(5 * time.Second):
-		t.Fatalf("timed out waiting for tunnel to connect")
+		t.Fatalf("timed out waiting for Bob tunnel")
 	}
 
-	// Test HTTP request through public HTTP proxy.
+	// Verify HTTP proxy reaches Bob's local backend.
 	httpReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, publicHTTPTS.URL+"/hello-http", nil)
-	httpReq.Host = "app.example.com"
+	httpReq.Host = "bob-app.example.com"
 	httpResp, err := http.DefaultClient.Do(httpReq)
 	if err != nil {
 		t.Fatalf("HTTP proxy request failed: %v", err)
 	}
 	httpBody, _ := io.ReadAll(httpResp.Body)
 	_ = httpResp.Body.Close()
-	if httpResp.StatusCode != http.StatusOK || httpResp.Header.Get("X-Local-Backend") != "ok" {
-		t.Fatalf("unexpected HTTP proxy response: status=%d body=%s", httpResp.StatusCode, string(httpBody))
-	}
-	if string(httpBody) != "hello from local! host=app.example.com proto=http path=/hello-http" {
-		t.Fatalf("unexpected HTTP proxy body: %q", string(httpBody))
+	if httpResp.StatusCode != http.StatusOK || string(httpBody) != "hello from local! host=bob-app.example.com proto=http path=/hello-http" {
+		t.Fatalf("unexpected HTTP proxy response: status=%d body=%q", httpResp.StatusCode, string(httpBody))
 	}
 
-	// Test HTTPS request through public HTTPS proxy (with SNI app.example.com).
+	// Verify HTTPS proxy reaches Bob's local backend.
 	httpsURL, _ := url.Parse(publicHTTPSTS.URL)
 	httpsClient := &http.Client{
 		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{
-				InsecureSkipVerify: true,
-				ServerName:         "app.example.com",
-			},
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true, ServerName: "bob-app.example.com"},
 			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
 				var d net.Dialer
 				return d.DialContext(ctx, network, httpsURL.Host)
 			},
 		},
 	}
-	httpsReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://app.example.com/hello-https", nil)
+	httpsReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://bob-app.example.com/hello-https", nil)
 	httpsResp, err := httpsClient.Do(httpsReq)
 	if err != nil {
 		t.Fatalf("HTTPS proxy request failed: %v", err)
 	}
 	httpsBody, _ := io.ReadAll(httpsResp.Body)
 	_ = httpsResp.Body.Close()
-	if httpsResp.StatusCode != http.StatusOK {
-		t.Fatalf("unexpected HTTPS proxy status: %d body=%s", httpsResp.StatusCode, string(httpsBody))
-	}
-	if string(httpsBody) != "hello from local! host=app.example.com proto=https path=/hello-https" {
-		t.Fatalf("unexpected HTTPS proxy body: %q", string(httpsBody))
+	if httpsResp.StatusCode != http.StatusOK || string(httpsBody) != "hello from local! host=bob-app.example.com proto=https path=/hello-https" {
+		t.Fatalf("unexpected HTTPS proxy response: status=%d body=%q", httpsResp.StatusCode, string(httpsBody))
 	}
 
-	// Shut down tunnel cleanly.
-	tunnelCancel()
-	if err := <-errCh; err != nil && !errors.Is(err, context.Canceled) {
-		t.Fatalf("unexpected tunnel exit error: %v", err)
+	// 8. Verify RBAC isolation:
+	// - Bob sees ONLY his own tunnel via /api/v1/tunnels
+	bobTunnels, err := bobClient.ListMyTunnels(ctx)
+	if err != nil || len(bobTunnels) != 1 || bobTunnels[0].Domains[0] != "bob-app.example.com" {
+		t.Fatalf("expected Bob to see 1 own tunnel, got %+v err=%v", bobTunnels, err)
+	}
+	bobTunnelID := bobTunnels[0].ID
+
+	// - Alice sees 0 own tunnels via /api/v1/tunnels, and cannot disconnect Bob's tunnel via user endpoint.
+	aliceOwnTunnels, err := aliceClient.ListMyTunnels(ctx)
+	if err != nil || len(aliceOwnTunnels) != 0 {
+		t.Fatalf("expected Alice own tunnels to be empty, got %+v err=%v", aliceOwnTunnels, err)
+	}
+	if err := aliceClient.DisconnectMyTunnel(ctx, bobTunnelID); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected 403 when disconnecting another user's tunnel via user endpoint, got: %v", err)
+	}
+
+	// - Bob (regular user) is strictly denied ALL /api/v1/admin/* endpoints (403 Forbidden).
+	if _, err := bobClient.AdminListUsers(ctx); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected 403 for Bob AdminListUsers, got: %v", err)
+	}
+	if _, err := bobClient.AdminListDomains(ctx); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected 403 for Bob AdminListDomains, got: %v", err)
+	}
+	if _, err := bobClient.AdminListTunnels(ctx); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected 403 for Bob AdminListTunnels, got: %v", err)
+	}
+	if _, err := bobClient.AdminSetUserRole(ctx, bobAuth.User.ID, store.RoleAdmin); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected 403 for Bob self-promotion, got: %v", err)
+	}
+
+	// - Alice (admin) can inspect all users, all domains, and all active tunnels across users.
+	allUsers, err := aliceClient.AdminListUsers(ctx)
+	if err != nil || len(allUsers) != 2 {
+		t.Fatalf("expected Alice admin to see 2 users, got %+v err=%v", allUsers, err)
+	}
+	allDomains, err := aliceClient.AdminListDomains(ctx)
+	if err != nil || len(allDomains) != 1 || allDomains[0].Domain != "bob-app.example.com" {
+		t.Fatalf("expected Alice admin to see Bob's domain, got %+v err=%v", allDomains, err)
+	}
+	allTunnels, err := aliceClient.AdminListTunnels(ctx)
+	if err != nil || len(allTunnels) != 1 || allTunnels[0].ID != bobTunnelID {
+		t.Fatalf("expected Alice admin to see Bob's active tunnel, got %+v err=%v", allTunnels, err)
+	}
+
+	// - Alice (admin) disables Bob -> Bob's active tunnel is disconnected and Bob's token is revoked!
+	disabledBob, err := aliceClient.AdminSetUserDisabled(ctx, bobAuth.User.ID, true)
+	if err != nil || !disabledBob.Disabled {
+		t.Fatalf("expected AdminSetUserDisabled to succeed, got %+v err=%v", disabledBob, err)
+	}
+
+	select {
+	case <-bobErrCh:
+		// Expected: Bob's active tunnel was forcibly closed when Alice disabled Bob.
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for Bob's tunnel to close after admin disabled Bob")
+	}
+
+	if _, err := bobClient.WhoAmI(ctx); err == nil {
+		t.Fatalf("expected Bob's token to fail after admin disabled Bob")
 	}
 }

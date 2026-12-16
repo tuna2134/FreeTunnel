@@ -198,6 +198,93 @@ func (c *Client) DeleteDomain(ctx context.Context, domain string) error {
 	return c.doJSON(ctx, http.MethodDelete, "/api/v1/domains/"+url.PathEscape(domain), nil, nil, true)
 }
 
+// ListMyTunnels returns active tunnels owned strictly by the authenticated user.
+func (c *Client) ListMyTunnels(ctx context.Context) ([]server.TunnelInfo, error) {
+	var resp struct {
+		Tunnels []server.TunnelInfo `json:"tunnels"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/tunnels", nil, &resp, true); err != nil {
+		return nil, err
+	}
+	return resp.Tunnels, nil
+}
+
+// DisconnectMyTunnel disconnects an active tunnel owned by the authenticated user.
+func (c *Client) DisconnectMyTunnel(ctx context.Context, tunnelID string) error {
+	return c.doJSON(ctx, http.MethodDelete, "/api/v1/tunnels/"+url.PathEscape(tunnelID), nil, nil, true)
+}
+
+// AdminListUsers returns all registered users (requires admin role).
+func (c *Client) AdminListUsers(ctx context.Context) ([]store.User, error) {
+	var resp struct {
+		Users []store.User `json:"users"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/admin/users", nil, &resp, true); err != nil {
+		return nil, err
+	}
+	return resp.Users, nil
+}
+
+// AdminSetUserRole sets a user's role to "admin" or "user" (requires admin role).
+func (c *Client) AdminSetUserRole(ctx context.Context, userID, role string) (*store.User, error) {
+	var resp struct {
+		User *store.User `json:"user"`
+	}
+	err := c.doJSON(ctx, http.MethodPut, "/api/v1/admin/users/"+url.PathEscape(userID)+"/role", map[string]string{
+		"role": role,
+	}, &resp, true)
+	if err != nil {
+		return nil, err
+	}
+	return resp.User, nil
+}
+
+// AdminSetUserDisabled enables or disables a user account (requires admin role).
+func (c *Client) AdminSetUserDisabled(ctx context.Context, userID string, disabled bool) (*store.User, error) {
+	var resp struct {
+		User *store.User `json:"user"`
+	}
+	err := c.doJSON(ctx, http.MethodPut, "/api/v1/admin/users/"+url.PathEscape(userID)+"/disabled", map[string]bool{
+		"disabled": disabled,
+	}, &resp, true)
+	if err != nil {
+		return nil, err
+	}
+	return resp.User, nil
+}
+
+// AdminListDomains returns all verified domains across all users (requires admin role).
+func (c *Client) AdminListDomains(ctx context.Context) ([]store.DomainRecord, error) {
+	var resp struct {
+		Domains []store.DomainRecord `json:"domains"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/admin/domains", nil, &resp, true); err != nil {
+		return nil, err
+	}
+	return resp.Domains, nil
+}
+
+// AdminDeleteDomain force-removes any domain regardless of owner (requires admin role).
+func (c *Client) AdminDeleteDomain(ctx context.Context, domain string) error {
+	return c.doJSON(ctx, http.MethodDelete, "/api/v1/admin/domains/"+url.PathEscape(domain), nil, nil, true)
+}
+
+// AdminListTunnels returns all active tunnels across all users (requires admin role).
+func (c *Client) AdminListTunnels(ctx context.Context) ([]server.TunnelInfo, error) {
+	var resp struct {
+		Tunnels []server.TunnelInfo `json:"tunnels"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/admin/tunnels", nil, &resp, true); err != nil {
+		return nil, err
+	}
+	return resp.Tunnels, nil
+}
+
+// AdminDisconnectTunnel forcibly disconnects any active tunnel (requires admin role).
+func (c *Client) AdminDisconnectTunnel(ctx context.Context, tunnelID string) error {
+	return c.doJSON(ctx, http.MethodDelete, "/api/v1/admin/tunnels/"+url.PathEscape(tunnelID), nil, nil, true)
+}
+
 // ConnectAndServe opens a multiplexed yamux tunnel for all domains in tf and forwards
 // incoming streams to their configured local targets until ctx is cancelled or the tunnel drops.
 // If onConnected is non-nil, it is invoked once the tunnel handshake succeeds.
