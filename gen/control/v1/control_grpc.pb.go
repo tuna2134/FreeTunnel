@@ -21,6 +21,7 @@ const _ = grpc.SupportPackageIsVersion9
 const (
 	ControlService_AuthorizeTunnel_FullMethodName     = "/freetunnel.control.v1.ControlService/AuthorizeTunnel"
 	ControlService_CheckDomainVerified_FullMethodName = "/freetunnel.control.v1.ControlService/CheckDomainVerified"
+	ControlService_ResolveRoute_FullMethodName        = "/freetunnel.control.v1.ControlService/ResolveRoute"
 	ControlService_NodeChannel_FullMethodName         = "/freetunnel.control.v1.ControlService/NodeChannel"
 )
 
@@ -28,17 +29,19 @@ const (
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 //
-// ControlService is the internal gRPC interface between Tunnel Server nodes (Data Plane)
-// and the FreeTunnel Controller (Control Plane).
+// ControlService is the internal gRPC interface exposed by the FreeTunnel Controller (Control Plane).
+// Multiple Tunnel Server nodes connect to ControlService over gRPC.
 type ControlServiceClient interface {
-	// AuthorizeTunnel validates a user's bearer token and requested domains against
-	// bbolt and DNS CNAME verification before a Tunnel Server accepts a yamux tunnel.
+	// AuthorizeTunnel validates a user's bearer token (including expiration & disabled state)
+	// and requested domains against bbolt and DNS TXT verification before a Tunnel Server accepts yamux.
 	AuthorizeTunnel(ctx context.Context, in *AuthorizeTunnelRequest, opts ...grpc.CallOption) (*AuthorizeTunnelResponse, error)
-	// CheckDomainVerified checks whether a domain is verified in bbolt (used for TLS autocert HostPolicy).
+	// CheckDomainVerified checks whether a domain is verified in bbolt.
 	CheckDomainVerified(ctx context.Context, in *CheckDomainVerifiedRequest, opts ...grpc.CallOption) (*CheckDomainVerifiedResponse, error)
+	// ResolveRoute looks up which Tunnel Server node currently hosts an active tunnel for a domain.
+	ResolveRoute(ctx context.Context, in *ResolveRouteRequest, opts ...grpc.CallOption) (*ResolveRouteResponse, error)
 	// NodeChannel maintains a bidirectional stream between each Tunnel Server node and the Controller.
-	// Tunnel Servers report node registration and live tunnel connect/disconnect events;
-	// the Controller pushes disconnect and domain-removal commands back to Tunnel Servers.
+	// Tunnel Servers report node registration, heartbeats, and live tunnel connect/disconnect events;
+	// the Controller pushes route table updates and disconnect/revocation commands back to all nodes.
 	NodeChannel(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[NodeEvent, ControllerCommand], error)
 }
 
@@ -70,6 +73,16 @@ func (c *controlServiceClient) CheckDomainVerified(ctx context.Context, in *Chec
 	return out, nil
 }
 
+func (c *controlServiceClient) ResolveRoute(ctx context.Context, in *ResolveRouteRequest, opts ...grpc.CallOption) (*ResolveRouteResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ResolveRouteResponse)
+	err := c.cc.Invoke(ctx, ControlService_ResolveRoute_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *controlServiceClient) NodeChannel(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[NodeEvent, ControllerCommand], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	stream, err := c.cc.NewStream(ctx, &ControlService_ServiceDesc.Streams[0], ControlService_NodeChannel_FullMethodName, cOpts...)
@@ -87,17 +100,19 @@ type ControlService_NodeChannelClient = grpc.BidiStreamingClient[NodeEvent, Cont
 // All implementations must embed UnimplementedControlServiceServer
 // for forward compatibility.
 //
-// ControlService is the internal gRPC interface between Tunnel Server nodes (Data Plane)
-// and the FreeTunnel Controller (Control Plane).
+// ControlService is the internal gRPC interface exposed by the FreeTunnel Controller (Control Plane).
+// Multiple Tunnel Server nodes connect to ControlService over gRPC.
 type ControlServiceServer interface {
-	// AuthorizeTunnel validates a user's bearer token and requested domains against
-	// bbolt and DNS CNAME verification before a Tunnel Server accepts a yamux tunnel.
+	// AuthorizeTunnel validates a user's bearer token (including expiration & disabled state)
+	// and requested domains against bbolt and DNS TXT verification before a Tunnel Server accepts yamux.
 	AuthorizeTunnel(context.Context, *AuthorizeTunnelRequest) (*AuthorizeTunnelResponse, error)
-	// CheckDomainVerified checks whether a domain is verified in bbolt (used for TLS autocert HostPolicy).
+	// CheckDomainVerified checks whether a domain is verified in bbolt.
 	CheckDomainVerified(context.Context, *CheckDomainVerifiedRequest) (*CheckDomainVerifiedResponse, error)
+	// ResolveRoute looks up which Tunnel Server node currently hosts an active tunnel for a domain.
+	ResolveRoute(context.Context, *ResolveRouteRequest) (*ResolveRouteResponse, error)
 	// NodeChannel maintains a bidirectional stream between each Tunnel Server node and the Controller.
-	// Tunnel Servers report node registration and live tunnel connect/disconnect events;
-	// the Controller pushes disconnect and domain-removal commands back to Tunnel Servers.
+	// Tunnel Servers report node registration, heartbeats, and live tunnel connect/disconnect events;
+	// the Controller pushes route table updates and disconnect/revocation commands back to all nodes.
 	NodeChannel(grpc.BidiStreamingServer[NodeEvent, ControllerCommand]) error
 	mustEmbedUnimplementedControlServiceServer()
 }
@@ -114,6 +129,9 @@ func (UnimplementedControlServiceServer) AuthorizeTunnel(context.Context, *Autho
 }
 func (UnimplementedControlServiceServer) CheckDomainVerified(context.Context, *CheckDomainVerifiedRequest) (*CheckDomainVerifiedResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method CheckDomainVerified not implemented")
+}
+func (UnimplementedControlServiceServer) ResolveRoute(context.Context, *ResolveRouteRequest) (*ResolveRouteResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ResolveRoute not implemented")
 }
 func (UnimplementedControlServiceServer) NodeChannel(grpc.BidiStreamingServer[NodeEvent, ControllerCommand]) error {
 	return status.Error(codes.Unimplemented, "method NodeChannel not implemented")
@@ -175,6 +193,24 @@ func _ControlService_CheckDomainVerified_Handler(srv interface{}, ctx context.Co
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ControlService_ResolveRoute_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ResolveRouteRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlServiceServer).ResolveRoute(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ControlService_ResolveRoute_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlServiceServer).ResolveRoute(ctx, req.(*ResolveRouteRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _ControlService_NodeChannel_Handler(srv interface{}, stream grpc.ServerStream) error {
 	return srv.(ControlServiceServer).NodeChannel(&grpc.GenericServerStream[NodeEvent, ControllerCommand]{ServerStream: stream})
 }
@@ -197,11 +233,121 @@ var ControlService_ServiceDesc = grpc.ServiceDesc{
 			MethodName: "CheckDomainVerified",
 			Handler:    _ControlService_CheckDomainVerified_Handler,
 		},
+		{
+			MethodName: "ResolveRoute",
+			Handler:    _ControlService_ResolveRoute_Handler,
+		},
 	},
 	Streams: []grpc.StreamDesc{
 		{
 			StreamName:    "NodeChannel",
 			Handler:       _ControlService_NodeChannel_Handler,
+			ServerStreams: true,
+			ClientStreams: true,
+		},
+	},
+	Metadata: "control/v1/control.proto",
+}
+
+const (
+	EdgeService_ProxyStream_FullMethodName = "/freetunnel.control.v1.EdgeService/ProxyStream"
+)
+
+// EdgeServiceClient is the client API for EdgeService service.
+//
+// For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
+//
+// EdgeService is the internal gRPC interface exposed by each Tunnel Server node (Data Plane).
+// Peer Tunnel Server nodes use EdgeService to forward HTTP requests for domains hosted on another node.
+type EdgeServiceClient interface {
+	// ProxyStream tunnels raw HTTP bytes for a target domain from a receiving Tunnel Server node
+	// to the peer Tunnel Server node that owns the active yamux session for that domain.
+	ProxyStream(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[ProxyChunk, ProxyChunk], error)
+}
+
+type edgeServiceClient struct {
+	cc grpc.ClientConnInterface
+}
+
+func NewEdgeServiceClient(cc grpc.ClientConnInterface) EdgeServiceClient {
+	return &edgeServiceClient{cc}
+}
+
+func (c *edgeServiceClient) ProxyStream(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[ProxyChunk, ProxyChunk], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &EdgeService_ServiceDesc.Streams[0], EdgeService_ProxyStream_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[ProxyChunk, ProxyChunk]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type EdgeService_ProxyStreamClient = grpc.BidiStreamingClient[ProxyChunk, ProxyChunk]
+
+// EdgeServiceServer is the server API for EdgeService service.
+// All implementations must embed UnimplementedEdgeServiceServer
+// for forward compatibility.
+//
+// EdgeService is the internal gRPC interface exposed by each Tunnel Server node (Data Plane).
+// Peer Tunnel Server nodes use EdgeService to forward HTTP requests for domains hosted on another node.
+type EdgeServiceServer interface {
+	// ProxyStream tunnels raw HTTP bytes for a target domain from a receiving Tunnel Server node
+	// to the peer Tunnel Server node that owns the active yamux session for that domain.
+	ProxyStream(grpc.BidiStreamingServer[ProxyChunk, ProxyChunk]) error
+	mustEmbedUnimplementedEdgeServiceServer()
+}
+
+// UnimplementedEdgeServiceServer must be embedded to have
+// forward compatible implementations.
+//
+// NOTE: this should be embedded by value instead of pointer to avoid a nil
+// pointer dereference when methods are called.
+type UnimplementedEdgeServiceServer struct{}
+
+func (UnimplementedEdgeServiceServer) ProxyStream(grpc.BidiStreamingServer[ProxyChunk, ProxyChunk]) error {
+	return status.Error(codes.Unimplemented, "method ProxyStream not implemented")
+}
+func (UnimplementedEdgeServiceServer) mustEmbedUnimplementedEdgeServiceServer() {}
+func (UnimplementedEdgeServiceServer) testEmbeddedByValue()                     {}
+
+// UnsafeEdgeServiceServer may be embedded to opt out of forward compatibility for this service.
+// Use of this interface is not recommended, as added methods to EdgeServiceServer will
+// result in compilation errors.
+type UnsafeEdgeServiceServer interface {
+	mustEmbedUnimplementedEdgeServiceServer()
+}
+
+func RegisterEdgeServiceServer(s grpc.ServiceRegistrar, srv EdgeServiceServer) {
+	// If the following call panics, it indicates UnimplementedEdgeServiceServer was
+	// embedded by pointer and is nil.  This will cause panics if an
+	// unimplemented method is ever invoked, so we test this at initialization
+	// time to prevent it from happening at runtime later due to I/O.
+	if t, ok := srv.(interface{ testEmbeddedByValue() }); ok {
+		t.testEmbeddedByValue()
+	}
+	s.RegisterService(&EdgeService_ServiceDesc, srv)
+}
+
+func _EdgeService_ProxyStream_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(EdgeServiceServer).ProxyStream(&grpc.GenericServerStream[ProxyChunk, ProxyChunk]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type EdgeService_ProxyStreamServer = grpc.BidiStreamingServer[ProxyChunk, ProxyChunk]
+
+// EdgeService_ServiceDesc is the grpc.ServiceDesc for EdgeService service.
+// It's only intended for direct use with grpc.RegisterService,
+// and not to be introspected or modified (even as a copy)
+var EdgeService_ServiceDesc = grpc.ServiceDesc{
+	ServiceName: "freetunnel.control.v1.EdgeService",
+	HandlerType: (*EdgeServiceServer)(nil),
+	Methods:     []grpc.MethodDesc{},
+	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "ProxyStream",
+			Handler:       _EdgeService_ProxyStream_Handler,
 			ServerStreams: true,
 			ClientStreams: true,
 		},

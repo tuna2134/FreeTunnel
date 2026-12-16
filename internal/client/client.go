@@ -82,15 +82,18 @@ type AdminAuthResult struct {
 
 // ControllerInfo holds discovery metadata returned by GET /api/v1/info.
 type ControllerInfo struct {
-	TunnelServerURL        string `json:"tunnel_server_url"`
-	VerifyBaseDomain       string `json:"verify_base_domain"`
-	DefaultTokenTTLSeconds int64  `json:"default_token_ttl_seconds"`
+	TunnelServerURL        string                     `json:"tunnel_server_url"`
+	TunnelServers          []api.TunnelServerEndpoint `json:"tunnel_servers,omitempty"`
+	CNAMEDomain            string                     `json:"cname_domain,omitempty"`
+	DefaultTokenTTLSeconds int64                      `json:"default_token_ttl_seconds"`
 }
 
 // VerifyResponse mirrors POST /api/v1/domains/verify response.
 type VerifyResponse struct {
 	AllVerified     bool                           `json:"all_verified"`
 	TunnelServerURL string                         `json:"tunnel_server_url,omitempty"`
+	TunnelServers   []api.TunnelServerEndpoint     `json:"tunnel_servers,omitempty"`
+	CNAMEDomain     string                         `json:"cname_domain,omitempty"`
 	Results         []api.DomainVerificationStatus `json:"results"`
 }
 
@@ -463,7 +466,8 @@ func (c *Client) AdminListNodes(ctx context.Context) ([]api.NodeInfo, error) {
 // Tunnel Data Plane Connection
 // =============================================================================
 
-// ConnectAndServe resolves the Tunnel Server URL, opens a multiplexed yamux tunnel for all domains in tf,
+// ConnectAndServe resolves candidate Tunnel Server URLs (least-loaded first), opens a multiplexed
+// yamux tunnel for all domains in tf (automatically failing over across Tunnel Server nodes),
 // and forwards incoming streams to their configured local targets until ctx is cancelled or the tunnel drops.
 func (c *Client) ConnectAndServe(ctx context.Context, tf tunnelfile.TunnelFile, onConnected func()) error {
 	domains := tf.Domains()
@@ -471,14 +475,30 @@ func (c *Client) ConnectAndServe(ctx context.Context, tf tunnelfile.TunnelFile, 
 		return fmt.Errorf("TunnelFile has no domains")
 	}
 
-	targetServerURL, err := c.resolveTunnelServerURL(ctx)
+	candidates, err := c.resolveTunnelServerURLs(ctx)
 	if err != nil {
 		return err
 	}
 
-	conn, br, err := c.dialAndUpgrade(ctx, targetServerURL, domains)
-	if err != nil {
-		return err
+	var (
+		conn net.Conn
+		br   *bufio.Reader
+	)
+	var lastErr error
+	for _, targetServerURL := range candidates {
+		conn, br, lastErr = c.dialAndUpgrade(ctx, targetServerURL, domains)
+		if lastErr == nil {
+			break
+		}
+		// Do not fail over on auth/verification rejections from Controller (401/403/400).
+		var unverifiedErr *UnverifiedDomainsError
+		if errors.As(lastErr, &unverifiedErr) || strings.Contains(lastErr.Error(), "server error (4") {
+			return lastErr
+		}
+		c.logf("failed to connect to tunnel server %s (%v); trying next candidate...", targetServerURL, lastErr)
+	}
+	if lastErr != nil {
+		return lastErr
 	}
 
 	bconn := tunnel.NewBufferedConn(conn, br)
@@ -529,18 +549,34 @@ func (c *Client) ConnectAndServe(ctx context.Context, tf tunnelfile.TunnelFile, 
 	}
 }
 
-func (c *Client) resolveTunnelServerURL(ctx context.Context) (string, error) {
+func (c *Client) resolveTunnelServerURLs(ctx context.Context) ([]string, error) {
 	if u := strings.TrimRight(strings.TrimSpace(c.TunnelServerURL), "/"); u != "" {
-		return u, nil
+		return []string{u}, nil
 	}
 	info, err := c.Info(ctx)
 	if err != nil {
-		return "", fmt.Errorf("discover tunnel server from controller: %w", err)
+		return nil, fmt.Errorf("discover tunnel servers from controller: %w", err)
 	}
-	if strings.TrimSpace(info.TunnelServerURL) == "" {
-		return "", errors.New("no tunnel server URL configured or connected to controller (pass --tunnel-server or start a free-tunnel-server node)")
+	seen := make(map[string]struct{})
+	var urls []string
+	add := func(raw string) {
+		u := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if u == "" {
+			return
+		}
+		if _, ok := seen[u]; !ok {
+			seen[u] = struct{}{}
+			urls = append(urls, u)
+		}
 	}
-	return strings.TrimRight(strings.TrimSpace(info.TunnelServerURL), "/"), nil
+	add(info.TunnelServerURL)
+	for _, ep := range info.TunnelServers {
+		add(ep.URL)
+	}
+	if len(urls) == 0 {
+		return nil, errors.New("no tunnel server URL configured or connected to controller (pass --tunnel-server or start a free-tunnel-server node)")
+	}
+	return urls, nil
 }
 
 func (c *Client) dialAndUpgrade(ctx context.Context, tunnelServerURL string, domains []string) (net.Conn, *bufio.Reader, error) {

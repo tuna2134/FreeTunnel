@@ -42,7 +42,7 @@ func newRootCmd() *cobra.Command {
 		SilenceErrors: true,
 	}
 
-	rootCmd.PersistentFlags().StringVar(&serverURL, "server", "", "FreeTunnel Controller URL (defaults to saved config or http://127.0.0.1:4040)")
+	rootCmd.PersistentFlags().StringVar(&serverURL, "server", "", "FreeTunnel Controller URL (defaults to saved config or http://127.0.0.1:8000)")
 
 	rootCmd.AddCommand(
 		newUpCmd(&serverURL),
@@ -139,7 +139,7 @@ func newUpCmd(serverURL *string) *cobra.Command {
 			domains := tf.Domains()
 			fmt.Printf("Loaded %s (%d domain(s))\n", path, len(domains))
 
-			discoveredTunnelURL, err := ensureDomainsVerified(ctx, cl, domains, noWait, verifyInterval)
+			discoveredTunnelURL, cnameDomain, err := ensureDomainsVerified(ctx, cl, domains, noWait, verifyInterval)
 			if err != nil {
 				return err
 			}
@@ -154,6 +154,12 @@ func newUpCmd(serverURL *string) *cobra.Command {
 						route := tf[d]
 						fmt.Printf("  https://%s  (http://%s)  ->  %s://%s\n",
 							d, d, route.To.NormalizedScheme(), route.To.Address())
+					}
+					if cnameDomain != "" {
+						fmt.Println("\nRoute DNS traffic with CNAME record(s):")
+						for _, d := range domains {
+							fmt.Printf("  %s  CNAME  %s\n", d, cnameDomain)
+						}
 					}
 					fmt.Println("\nPress Ctrl+C to stop.")
 				})
@@ -176,20 +182,20 @@ func newUpCmd(serverURL *string) *cobra.Command {
 
 	cmd.Flags().StringVarP(&filePath, "file", "f", "", "Path to TunnelFile (defaults to ./TunnelFile)")
 	cmd.Flags().StringVar(&tunnelServerURL, "tunnel-server", "", "Optional Tunnel Server URL override (auto-discovered from Controller if omitted)")
-	cmd.Flags().BoolVar(&noWait, "no-wait", false, "Exit immediately if any domain fails CNAME verification instead of polling")
-	cmd.Flags().DurationVar(&verifyInterval, "verify-interval", 5*time.Second, "Interval between DNS CNAME verification retries")
+	cmd.Flags().BoolVar(&noWait, "no-wait", false, "Exit immediately if any domain fails TXT verification instead of polling")
+	cmd.Flags().DurationVar(&verifyInterval, "verify-interval", 5*time.Second, "Interval between DNS TXT verification retries")
 	cmd.Flags().BoolVar(&reconnect, "reconnect", true, "Automatically reconnect if the tunnel drops")
 	cmd.Flags().BoolVar(&insecureTLS, "insecure", false, "Skip TLS certificate verification when connecting to the Tunnel Server")
 
 	return cmd
 }
 
-func ensureDomainsVerified(ctx context.Context, cl *client.Client, domains []string, noWait bool, interval time.Duration) (string, error) {
+func ensureDomainsVerified(ctx context.Context, cl *client.Client, domains []string, noWait bool, interval time.Duration) (string, string, error) {
 	printedNotice := false
 	for {
 		resp, err := cl.VerifyDomains(ctx, domains)
 		if err != nil {
-			return "", fmt.Errorf("verify domains: %w", err)
+			return "", "", fmt.Errorf("verify domains: %w", err)
 		}
 
 		var conflicts []string
@@ -203,7 +209,7 @@ func ensureDomainsVerified(ctx context.Context, cl *client.Client, domains []str
 		}
 
 		if len(conflicts) > 0 {
-			return "", fmt.Errorf("domain ownership conflict:\n  %s", strings.Join(conflicts, "\n  "))
+			return "", "", fmt.Errorf("domain ownership conflict:\n  %s", strings.Join(conflicts, "\n  "))
 		}
 
 		if len(pending) == 0 && resp.AllVerified {
@@ -211,37 +217,40 @@ func ensureDomainsVerified(ctx context.Context, cl *client.Client, domains []str
 				if r.AlreadyVerified {
 					fmt.Printf("  [ok] %s (already verified)\n", r.Domain)
 				} else {
-					fmt.Printf("  [ok] %s (verified via CNAME %s -> %s)\n", r.Domain, r.CNAMEHost, r.CNAMETarget)
+					fmt.Printf("  [ok] %s (verified via TXT %s)\n", r.Domain, r.TXTHost)
 				}
 			}
-			return resp.TunnelServerURL, nil
+			return resp.TunnelServerURL, resp.CNAMEDomain, nil
 		}
 
 		if !printedNotice {
 			fmt.Println("\nDomain ownership verification required.")
-			fmt.Println("Add the following DNS CNAME record(s) to verify ownership:")
-			printCNAMEInstructions(pending)
+			fmt.Println("Add the following DNS TXT record(s) to verify ownership:")
+			printTXTInstructions(pending)
+			if resp.CNAMEDomain != "" {
+				fmt.Printf("And point your domain(s) via CNAME to: %s\n\n", resp.CNAMEDomain)
+			}
 			printedNotice = true
 		}
 
 		if noWait {
-			return "", fmt.Errorf("one or more domains are not yet verified via CNAME")
+			return "", "", fmt.Errorf("one or more domains are not yet verified via TXT record")
 		}
 
-		fmt.Printf("Waiting for CNAME record propagation (retrying every %s, Ctrl+C to cancel)...\n", interval)
+		fmt.Printf("Waiting for TXT record propagation (retrying every %s, Ctrl+C to cancel)...\n", interval)
 		select {
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return "", "", ctx.Err()
 		case <-time.After(interval):
 		}
 	}
 }
 
-func printCNAMEInstructions(items []api.DomainVerificationStatus) {
+func printTXTInstructions(items []api.DomainVerificationStatus) {
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "  DOMAIN\tTYPE\tHOST\tTARGET")
+	_, _ = fmt.Fprintln(tw, "  DOMAIN\tTYPE\tHOST\tVALUE")
 	for _, it := range items {
-		_, _ = fmt.Fprintf(tw, "  %s\tCNAME\t%s\t%s\n", it.Domain, it.CNAMEHost, it.CNAMETarget)
+		_, _ = fmt.Fprintf(tw, "  %s\tTXT\t%s\t%s\n", it.Domain, it.TXTHost, it.TXTValue)
 	}
 	_ = tw.Flush()
 	fmt.Println()
@@ -594,10 +603,10 @@ func newDomainsCmd(serverURL *string) *cobra.Command {
 					return nil
 				}
 				tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-				_, _ = fmt.Fprintln(tw, "DOMAIN\tVERIFIED AT\tCNAME HOST\tCNAME TARGET")
+				_, _ = fmt.Fprintln(tw, "DOMAIN\tVERIFIED AT\tTXT HOST\tTXT VALUE")
 				for _, d := range list {
 					_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n",
-						d.Domain, d.VerifiedAt.Format(time.RFC3339), d.CNAMEHost, d.CNAMETarget)
+						d.Domain, d.VerifiedAt.Format(time.RFC3339), d.TXTHost, d.TXTValue)
 				}
 				_ = tw.Flush()
 				return nil
@@ -605,7 +614,7 @@ func newDomainsCmd(serverURL *string) *cobra.Command {
 		},
 		&cobra.Command{
 			Use:   "verify <domain...>",
-			Short: "Check CNAME domain verification status or print required CNAME records",
+			Short: "Check TXT domain verification status or print required TXT records",
 			Args:  cobra.MinimumNArgs(1),
 			RunE: func(cmd *cobra.Command, args []string) error {
 				cl, _, err := resolveClient(*serverURL)
@@ -630,8 +639,11 @@ func newDomainsCmd(serverURL *string) *cobra.Command {
 					}
 				}
 				if len(pending) > 0 {
-					fmt.Println("\nAdd the following CNAME record(s):")
-					printCNAMEInstructions(pending)
+					fmt.Println("\nAdd the following TXT record(s):")
+					printTXTInstructions(pending)
+				}
+				if resp.CNAMEDomain != "" {
+					fmt.Printf("CNAME target domain: %s\n", resp.CNAMEDomain)
 				}
 				return nil
 			},

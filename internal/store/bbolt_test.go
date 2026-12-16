@@ -98,15 +98,18 @@ func TestStoreIndependentAdminsMultiTokensAndDomains(t *testing.T) {
 		t.Fatalf("expected never-exp token still valid, got u=%+v err=%v", u, err)
 	}
 
-	// 3. Domain ownership & durability across bbolt reopen.
-	ch, err := st.GetOrCreateDomainChallenge(u1.ID, "app.example.com", "freetunnel.local")
+	// 3. Domain ownership (TXT challenge) & durability across bbolt reopen.
+	ch, err := st.GetOrCreateDomainChallenge(u1.ID, "app.example.com")
 	if err != nil {
 		t.Fatalf("GetOrCreateDomainChallenge: %v", err)
 	}
-	if _, err := st.MarkDomainVerified(u1.ID, "app.example.com", ch.CNAMEHost, ch.CNAMETarget); err != nil {
+	if ch.TXTHost != "_freetunnel.app.example.com" || ch.TXTValue != "freetunnel-verify="+ch.Token {
+		t.Fatalf("unexpected TXT challenge: %+v", ch)
+	}
+	if _, err := st.MarkDomainVerified(u1.ID, "app.example.com", ch.TXTHost, ch.TXTValue); err != nil {
 		t.Fatalf("MarkDomainVerified: %v", err)
 	}
-	if _, err := st.GetOrCreateDomainChallenge(u2.ID, "app.example.com", "freetunnel.local"); !errors.Is(err, ErrDomainOwnedByOthers) {
+	if _, err := st.GetOrCreateDomainChallenge(u2.ID, "app.example.com"); !errors.Is(err, ErrDomainOwnedByOthers) {
 		t.Fatalf("expected ErrDomainOwnedByOthers, got %v", err)
 	}
 

@@ -188,7 +188,7 @@ func newRootCmd() *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&dbPath, "db", "free-tunnel.db", "Path to bbolt database file")
-	cmd.Flags().StringVar(&httpAddr, "http-addr", ":4040", "Listen address for HTTP Control API & GitHub OAuth")
+	cmd.Flags().StringVar(&httpAddr, "http-addr", ":8000", "Listen address for HTTP Control API & GitHub OAuth (port 8000)")
 	cmd.Flags().StringVar(&grpcAddr, "grpc-addr", ":50051", "Listen address for internal gRPC ControlService")
 	cmd.Flags().StringVar(&controlBaseURL, "control-url", "", "External HTTP Control API URL for GitHub OAuth callbacks")
 	cmd.Flags().StringVar(&tunnelServerURL, "tunnel-server-url", "", "Default external Tunnel Server URL advertised to clients")

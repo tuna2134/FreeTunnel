@@ -111,24 +111,24 @@ type AdminToken struct {
 
 // DomainRecord represents a verified domain owned by a specific GitHub user.
 type DomainRecord struct {
-	Domain      string    `json:"domain"`
-	UserID      string    `json:"user_id"`
-	CNAMEHost   string    `json:"cname_host"`
-	CNAMETarget string    `json:"cname_target"`
-	Verified    bool      `json:"verified"`
-	VerifiedAt  time.Time `json:"verified_at"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	Domain     string    `json:"domain"`
+	UserID     string    `json:"user_id"`
+	TXTHost    string    `json:"txt_host"`
+	TXTValue   string    `json:"txt_value"`
+	Verified   bool      `json:"verified"`
+	VerifiedAt time.Time `json:"verified_at"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
 }
 
-// DomainChallenge stores a pending CNAME verification challenge for a (user, domain) pair.
+// DomainChallenge stores a pending TXT verification challenge for a (user, domain) pair.
 type DomainChallenge struct {
-	Domain      string    `json:"domain"`
-	UserID      string    `json:"user_id"`
-	Token       string    `json:"token"`
-	CNAMEHost   string    `json:"cname_host"`
-	CNAMETarget string    `json:"cname_target"`
-	CreatedAt   time.Time `json:"created_at"`
+	Domain    string    `json:"domain"`
+	UserID    string    `json:"user_id"`
+	Token     string    `json:"token"`
+	TXTHost   string    `json:"txt_host"`
+	TXTValue  string    `json:"txt_value"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // LoginSession tracks an in-flight CLI GitHub OAuth login request.
@@ -1019,11 +1019,10 @@ func (s *Store) ListAllDomains() ([]DomainRecord, error) {
 	return domains, nil
 }
 
-// GetOrCreateDomainChallenge returns an existing CNAME challenge for (userID, domain) or creates a new one.
-func (s *Store) GetOrCreateDomainChallenge(userID, domain, verifyBaseDomain string) (*DomainChallenge, error) {
+// GetOrCreateDomainChallenge returns an existing TXT challenge for (userID, domain) or creates a new one.
+func (s *Store) GetOrCreateDomainChallenge(userID, domain string) (*DomainChallenge, error) {
 	var ch DomainChallenge
 	key := challengeKey(userID, domain)
-	base := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(verifyBaseDomain)), ".")
 
 	err := s.db.Update(func(tx *bolt.Tx) error {
 		if raw := tx.Bucket(bucketDomains).Get([]byte(domain)); raw != nil {
@@ -1038,30 +1037,23 @@ func (s *Store) GetOrCreateDomainChallenge(userID, domain, verifyBaseDomain stri
 
 		cb := tx.Bucket(bucketDomainChallenges)
 		if raw := cb.Get(key); raw != nil {
-			if err := json.Unmarshal(raw, &ch); err == nil && ch.Token != "" {
-				expectedTarget := fmt.Sprintf("%s.verify.%s", ch.Token, base)
-				if ch.CNAMETarget != expectedTarget {
-					ch.CNAMETarget = expectedTarget
-					if encoded, err := json.Marshal(ch); err == nil {
-						_ = cb.Put(key, encoded)
-					}
-				}
+			if err := json.Unmarshal(raw, &ch); err == nil && ch.Token != "" && ch.TXTValue != "" {
 				return nil
 			}
 		}
 
-		tokHex, err := randomHex(10)
+		tokHex, err := randomHex(12)
 		if err != nil {
 			return err
 		}
 		token := "ft-" + tokHex
 		ch = DomainChallenge{
-			Domain:      domain,
-			UserID:      userID,
-			Token:       token,
-			CNAMEHost:   "_freetunnel." + domain,
-			CNAMETarget: fmt.Sprintf("%s.verify.%s", token, base),
-			CreatedAt:   time.Now().UTC(),
+			Domain:    domain,
+			UserID:    userID,
+			Token:     token,
+			TXTHost:   "_freetunnel." + domain,
+			TXTValue:  "freetunnel-verify=" + token,
+			CreatedAt: time.Now().UTC(),
 		}
 		encoded, err := json.Marshal(ch)
 		if err != nil {
@@ -1075,8 +1067,8 @@ func (s *Store) GetOrCreateDomainChallenge(userID, domain, verifyBaseDomain stri
 	return &ch, nil
 }
 
-// MarkDomainVerified atomically persists verified ownership for a domain and removes the pending challenge.
-func (s *Store) MarkDomainVerified(userID, domain, cnameHost, cnameTarget string) (*DomainRecord, error) {
+// MarkDomainVerified atomically persists verified ownership for a domain and removes the pending TXT challenge.
+func (s *Store) MarkDomainVerified(userID, domain, txtHost, txtValue string) (*DomainRecord, error) {
 	var rec DomainRecord
 	now := time.Now().UTC()
 
@@ -1098,8 +1090,8 @@ func (s *Store) MarkDomainVerified(userID, domain, cnameHost, cnameTarget string
 		}
 		rec.Domain = domain
 		rec.UserID = userID
-		rec.CNAMEHost = cnameHost
-		rec.CNAMETarget = cnameTarget
+		rec.TXTHost = txtHost
+		rec.TXTValue = txtValue
 		rec.Verified = true
 		rec.VerifiedAt = now
 		rec.UpdatedAt = now

@@ -1,0 +1,42 @@
+# Standalone Tunnel Server VM deployment (run 1 or more VMs pointing at the same Controller VM)
+# Exposes HTTP :8000 (tunnel connect + health + proxy), gRPC :50051 (EdgeService for peer forwarding),
+# and public HTTP :80 / HTTPS :443.
+services:
+  tunnel-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: tunnel-server
+    image: freetunnel-server:latest
+    container_name: free-tunnel-server
+    restart: unless-stopped
+    environment:
+      FREETUNNEL_NODE_ID: ${FREETUNNEL_NODE_ID:?FREETUNNEL_NODE_ID is required (unique per VM, e.g. edge-tokyo-1)}
+      FREETUNNEL_CONTROLLER_GRPC: ${FREETUNNEL_CONTROLLER_GRPC:?FREETUNNEL_CONTROLLER_GRPC is required (e.g. 10.0.0.10:50051)}
+      FREETUNNEL_GRPC_ADVERTISE_ADDR: ${FREETUNNEL_GRPC_ADVERTISE_ADDR:?FREETUNNEL_GRPC_ADVERTISE_ADDR is required (this VM's reachable gRPC host:50051)}
+      FREETUNNEL_INTERNAL_TOKEN: ${FREETUNNEL_INTERNAL_TOKEN:?FREETUNNEL_INTERNAL_TOKEN is required}
+      FREETUNNEL_TUNNEL_PUBLIC_URL: ${FREETUNNEL_TUNNEL_PUBLIC_URL:?FREETUNNEL_TUNNEL_PUBLIC_URL is required (e.g. http://edge-1.example.com:8000)}
+      FREETUNNEL_CNAME_DOMAIN: ${FREETUNNEL_CNAME_DOMAIN:?FREETUNNEL_CNAME_DOMAIN is required (e.g. edge-1.tunnel.example.com)}
+    command:
+      - --http-addr=:8000
+      - --grpc-addr=:50051
+      - --public-http-addr=:80
+      - --public-https-addr=:443
+      - --autocert-dir=/data/certs
+      - --self-signed
+    ports:
+      - "8000:8000"
+      - "50051:50051"
+      - "80:80"
+      - "443:443"
+    volumes:
+      - freetunnel-certs:/data/certs
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8000/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 3s
+
+volumes:
+  freetunnel-certs:

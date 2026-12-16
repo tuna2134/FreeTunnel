@@ -4,25 +4,37 @@ package freetunnel.control.v1;
 
 option go_package = "github.com/tuna2134/FreeTunnel/gen/control/v1;controlv1";
 
-// ControlService is the internal gRPC interface between Tunnel Server nodes (Data Plane)
-// and the FreeTunnel Controller (Control Plane).
+// ControlService is the internal gRPC interface exposed by the FreeTunnel Controller (Control Plane).
+// Multiple Tunnel Server nodes connect to ControlService over gRPC.
 service ControlService {
-  // AuthorizeTunnel validates a user's bearer token and requested domains against
-  // bbolt and DNS CNAME verification before a Tunnel Server accepts a yamux tunnel.
+  // AuthorizeTunnel validates a user's bearer token (including expiration & disabled state)
+  // and requested domains against bbolt and DNS TXT verification before a Tunnel Server accepts yamux.
   rpc AuthorizeTunnel(AuthorizeTunnelRequest) returns (AuthorizeTunnelResponse);
 
-  // CheckDomainVerified checks whether a domain is verified in bbolt (used for TLS autocert HostPolicy).
+  // CheckDomainVerified checks whether a domain is verified in bbolt.
   rpc CheckDomainVerified(CheckDomainVerifiedRequest) returns (CheckDomainVerifiedResponse);
 
+  // ResolveRoute looks up which Tunnel Server node currently hosts an active tunnel for a domain.
+  rpc ResolveRoute(ResolveRouteRequest) returns (ResolveRouteResponse);
+
   // NodeChannel maintains a bidirectional stream between each Tunnel Server node and the Controller.
-  // Tunnel Servers report node registration and live tunnel connect/disconnect events;
-  // the Controller pushes disconnect and domain-removal commands back to Tunnel Servers.
+  // Tunnel Servers report node registration, heartbeats, and live tunnel connect/disconnect events;
+  // the Controller pushes route table updates and disconnect/revocation commands back to all nodes.
   rpc NodeChannel(stream NodeEvent) returns (stream ControllerCommand);
+}
+
+// EdgeService is the internal gRPC interface exposed by each Tunnel Server node (Data Plane).
+// Peer Tunnel Server nodes use EdgeService to forward HTTP requests for domains hosted on another node.
+service EdgeService {
+  // ProxyStream tunnels raw HTTP bytes for a target domain from a receiving Tunnel Server node
+  // to the peer Tunnel Server node that owns the active yamux session for that domain.
+  rpc ProxyStream(stream ProxyChunk) returns (stream ProxyChunk);
 }
 
 message AuthorizeTunnelRequest {
   string bearer_token = 1;
   repeated string domains = 2;
+  string node_id = 3;
 }
 
 message DomainVerificationItem {
@@ -30,10 +42,11 @@ message DomainVerificationItem {
   bool verified = 2;
   bool already_verified = 3;
   bool conflict = 4;
-  string cname_host = 5;
-  string cname_target = 6;
-  string observed_cname = 7;
-  string message = 8;
+  string txt_host = 5;
+  string txt_value = 6;
+  repeated string observed_txt = 7;
+  string cname_domain = 8;
+  string message = 9;
 }
 
 message AuthorizeTunnelResponse {
@@ -42,9 +55,10 @@ message AuthorizeTunnelResponse {
   string error_message = 3;
   string user_id = 4;
   string github_login = 5;
-  string role = 6;
-  repeated string domains = 7;
-  repeated DomainVerificationItem unverified_domains = 8;
+  string token_id = 6;
+  int64 token_expires_at_unix = 7;
+  repeated string domains = 8;
+  repeated DomainVerificationItem unverified_domains = 9;
 }
 
 message CheckDomainVerifiedRequest {
@@ -55,17 +69,43 @@ message CheckDomainVerifiedResponse {
   bool verified = 1;
 }
 
+message ResolveRouteRequest {
+  string domain = 1;
+}
+
+message RouteEntry {
+  string domain = 1;
+  string tunnel_id = 2;
+  string node_id = 3;
+  string node_grpc_addr = 4;
+  string user_id = 5;
+}
+
+message ResolveRouteResponse {
+  bool found = 1;
+  RouteEntry route = 2;
+}
+
 message NodeEvent {
   oneof event {
     NodeHello hello = 1;
-    TunnelConnected tunnel_connected = 2;
-    TunnelDisconnected tunnel_disconnected = 3;
+    NodeHeartbeat heartbeat = 2;
+    TunnelConnected tunnel_connected = 3;
+    TunnelDisconnected tunnel_disconnected = 4;
   }
 }
 
 message NodeHello {
   string node_id = 1;
   string tunnel_public_url = 2;
+  string grpc_advertise_addr = 3;
+  string cname_domain = 4;
+}
+
+message NodeHeartbeat {
+  string node_id = 1;
+  int32 active_tunnels = 2;
+  int64 timestamp_unix = 3;
 }
 
 message TunnelConnected {
@@ -73,8 +113,10 @@ message TunnelConnected {
   string node_id = 2;
   string user_id = 3;
   string github_login = 4;
-  repeated string domains = 5;
-  int64 connected_at_unix = 6;
+  string token_id = 5;
+  int64 token_expires_at_unix = 6;
+  repeated string domains = 7;
+  int64 connected_at_unix = 8;
 }
 
 message TunnelDisconnected {
@@ -86,7 +128,11 @@ message ControllerCommand {
   oneof command {
     DisconnectTunnelCommand disconnect_tunnel = 1;
     DisconnectUserCommand disconnect_user = 2;
-    RemoveDomainCommand remove_domain = 3;
+    DisconnectTokenCommand disconnect_token = 3;
+    RemoveDomainCommand remove_domain = 4;
+    RouteSnapshotCommand route_snapshot = 5;
+    RouteUpsertCommand route_upsert = 6;
+    RouteDeleteCommand route_delete = 7;
   }
 }
 
@@ -98,6 +144,28 @@ message DisconnectUserCommand {
   string user_id = 1;
 }
 
+message DisconnectTokenCommand {
+  string token_id = 1;
+}
+
 message RemoveDomainCommand {
   string domain = 1;
+}
+
+message RouteSnapshotCommand {
+  repeated RouteEntry routes = 1;
+}
+
+message RouteUpsertCommand {
+  RouteEntry route = 1;
+}
+
+message RouteDeleteCommand {
+  string domain = 1;
+  string tunnel_id = 2;
+}
+
+message ProxyChunk {
+  string domain = 1;
+  bytes data = 2;
 }

@@ -1,0 +1,41 @@
+# Standalone Controller VM deployment
+# Exposes ONLY HTTP :8000 (Control API & GitHub OAuth) and gRPC :50051 (ControlService)
+services:
+  controller:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: controller
+    image: freetunnel-controller:latest
+    container_name: free-tunnel-controller
+    restart: unless-stopped
+    environment:
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+      FREETUNNEL_ADMIN_KEY: ${FREETUNNEL_ADMIN_KEY:-}
+      FREETUNNEL_ADMIN_USERNAME: ${FREETUNNEL_ADMIN_USERNAME:-admin}
+      FREETUNNEL_ADMIN_PASSWORD: ${FREETUNNEL_ADMIN_PASSWORD:-}
+      FREETUNNEL_DEFAULT_TOKEN_TTL: ${FREETUNNEL_DEFAULT_TOKEN_TTL:-720h}
+      FREETUNNEL_ADMIN_SESSION_TTL: ${FREETUNNEL_ADMIN_SESSION_TTL:-24h}
+      FREETUNNEL_INTERNAL_TOKEN: ${FREETUNNEL_INTERNAL_TOKEN:?FREETUNNEL_INTERNAL_TOKEN is required}
+      FREETUNNEL_CONTROL_URL: ${FREETUNNEL_CONTROL_URL:-}
+      FREETUNNEL_TUNNEL_SERVER_URL: ${FREETUNNEL_TUNNEL_SERVER_URL:-}
+      FREETUNNEL_VERIFY_DOMAIN: ${FREETUNNEL_VERIFY_DOMAIN:-freetunnel.local}
+    command:
+      - --db=/data/free-tunnel.db
+      - --http-addr=:8000
+      - --grpc-addr=:50051
+    ports:
+      - "${CONTROL_HTTP_PORT:-8000}:8000"
+      - "${CONTROL_GRPC_PORT:-50051}:50051"
+    volumes:
+      - freetunnel-controller-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8000/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 3s
+
+volumes:
+  freetunnel-controller-data:

@@ -39,7 +39,7 @@ func newRootCmd() *cobra.Command {
 		SilenceErrors: true,
 	}
 
-	rootCmd.PersistentFlags().StringVar(&serverURL, "server", "", "FreeTunnel Controller URL (defaults to saved admin config or http://127.0.0.1:4040)")
+	rootCmd.PersistentFlags().StringVar(&serverURL, "server", "", "FreeTunnel Controller URL (defaults to saved admin config or http://127.0.0.1:8000)")
 	rootCmd.PersistentFlags().StringVar(&adminKey, "admin-key", "", "Master Admin Key (or FREETUNNEL_ADMIN_KEY env var)")
 
 	rootCmd.AddCommand(
@@ -551,10 +551,18 @@ func newAdminNodesCmd(serverURL, adminKey *string) *cobra.Command {
 				return nil
 			}
 			tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-			_, _ = fmt.Fprintln(tw, "NODE ID\tTUNNEL PUBLIC URL\tCONNECTED AT")
+			_, _ = fmt.Fprintln(tw, "NODE ID\tHTTP URL\tGRPC ADDR\tCNAME DOMAIN\tTUNNELS\tLAST HEARTBEAT")
 			for _, n := range nodes {
-				_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\n",
-					n.NodeID, n.TunnelPublicURL, n.ConnectedAt.Format(time.RFC3339))
+				hb := "-"
+				if !n.LastHeartbeatAt.IsZero() {
+					hb = n.LastHeartbeatAt.Format(time.RFC3339)
+				}
+				cname := n.CNAMEDomain
+				if cname == "" {
+					cname = "-"
+				}
+				_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\n",
+					n.NodeID, n.TunnelPublicURL, n.GRPCAdvertiseAddr, cname, n.ActiveTunnels, hb)
 			}
 			_ = tw.Flush()
 			return nil

@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 )
 
-const DefaultServerURL = "http://127.0.0.1:4040"
+const DefaultServerURL = "http://127.0.0.1:8000"
 
 // Config stores local CLI authentication and Controller settings for regular GitHub users.
 type Config struct {

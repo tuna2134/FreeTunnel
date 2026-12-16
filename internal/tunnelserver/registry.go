@@ -16,14 +16,16 @@ import (
 
 // ActiveTunnel represents a live multiplexed yamux tunnel session hosted on this Tunnel Server node.
 type ActiveTunnel struct {
-	ID          string
-	NodeID      string
-	UserID      string
-	GitHubLogin string
-	Domains     []string
-	Session     *yamux.Session
-	Transport   *http.Transport
-	ConnectedAt time.Time
+	ID             string
+	NodeID         string
+	UserID         string
+	GitHubLogin    string
+	TokenID        string
+	TokenExpiresAt time.Time
+	Domains        []string
+	Session        *yamux.Session
+	Transport      *http.Transport
+	ConnectedAt    time.Time
 }
 
 // Info returns a snapshot of this tunnel's metadata.
@@ -33,6 +35,7 @@ func (t *ActiveTunnel) Info() api.TunnelInfo {
 		NodeID:      t.NodeID,
 		UserID:      t.UserID,
 		GitHubLogin: t.GitHubLogin,
+		TokenID:     t.TokenID,
 		Domains:     append([]string(nil), t.Domains...),
 		ConnectedAt: t.ConnectedAt,
 	}
@@ -70,7 +73,7 @@ func NewRegistry(nodeID string) *Registry {
 }
 
 // Register binds domains to a newly established yamux session.
-func (r *Registry) Register(userID, githubLogin string, domains []string, session *yamux.Session) *ActiveTunnel {
+func (r *Registry) Register(userID, githubLogin, tokenID string, tokenExpiresAt time.Time, domains []string, session *yamux.Session) *ActiveTunnel {
 	r.mu.Lock()
 	r.counter++
 	id := fmt.Sprintf("%s-tun_%d", r.nodeID, r.counter)
@@ -99,14 +102,16 @@ func (r *Registry) Register(userID, githubLogin string, domains []string, sessio
 	}
 
 	at := &ActiveTunnel{
-		ID:          id,
-		NodeID:      r.nodeID,
-		UserID:      userID,
-		GitHubLogin: githubLogin,
-		Domains:     append([]string(nil), domains...),
-		Session:     session,
-		Transport:   transport,
-		ConnectedAt: time.Now().UTC(),
+		ID:             id,
+		NodeID:         r.nodeID,
+		UserID:         userID,
+		GitHubLogin:    githubLogin,
+		TokenID:        tokenID,
+		TokenExpiresAt: tokenExpiresAt,
+		Domains:        append([]string(nil), domains...),
+		Session:        session,
+		Transport:      transport,
+		ConnectedAt:    time.Now().UTC(),
 	}
 
 	r.byID[id] = at
@@ -133,7 +138,7 @@ func (r *Registry) Unregister(at *ActiveTunnel) {
 	at.Close()
 }
 
-// Lookup returns the active tunnel serving the given normalized domain.
+// Lookup returns the active tunnel serving the given normalized domain on this node.
 func (r *Registry) Lookup(domain string) (*ActiveTunnel, bool) {
 	r.mu.RLock()
 	at, ok := r.byHost[domain]
@@ -144,7 +149,20 @@ func (r *Registry) Lookup(domain string) (*ActiveTunnel, bool) {
 	return at, true
 }
 
-// Snapshot returns all currently active tunnels on this node (used to re-sync with Controller after reconnect).
+// ActiveCount returns the number of live tunnels currently hosted on this node.
+func (r *Registry) ActiveCount() int {
+	r.mu.RLock()
+	n := 0
+	for _, at := range r.byID {
+		if at != nil && !at.Session.IsClosed() {
+			n++
+		}
+	}
+	r.mu.RUnlock()
+	return n
+}
+
+// Snapshot returns all currently active tunnels on this node.
 func (r *Registry) Snapshot() []api.TunnelInfo {
 	r.mu.RLock()
 	out := make([]api.TunnelInfo, 0, len(r.byID))
@@ -175,6 +193,25 @@ func (r *Registry) DisconnectUser(userID string) int {
 	var targets []*ActiveTunnel
 	for _, at := range r.byID {
 		if at != nil && at.UserID == userID {
+			targets = append(targets, at)
+		}
+	}
+	r.mu.RUnlock()
+	for _, at := range targets {
+		r.Unregister(at)
+	}
+	return len(targets)
+}
+
+// DisconnectToken closes and unregisters all active tunnels authenticated with tokenID.
+func (r *Registry) DisconnectToken(tokenID string) int {
+	if tokenID == "" {
+		return 0
+	}
+	r.mu.RLock()
+	var targets []*ActiveTunnel
+	for _, at := range r.byID {
+		if at != nil && at.TokenID == tokenID {
 			targets = append(targets, at)
 		}
 	}

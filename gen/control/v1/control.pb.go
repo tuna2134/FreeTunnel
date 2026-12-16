@@ -25,6 +25,7 @@ type AuthorizeTunnelRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	BearerToken   string                 `protobuf:"bytes,1,opt,name=bearer_token,json=bearerToken,proto3" json:"bearer_token,omitempty"`
 	Domains       []string               `protobuf:"bytes,2,rep,name=domains,proto3" json:"domains,omitempty"`
+	NodeId        string                 `protobuf:"bytes,3,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -73,16 +74,24 @@ func (x *AuthorizeTunnelRequest) GetDomains() []string {
 	return nil
 }
 
+func (x *AuthorizeTunnelRequest) GetNodeId() string {
+	if x != nil {
+		return x.NodeId
+	}
+	return ""
+}
+
 type DomainVerificationItem struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	Domain          string                 `protobuf:"bytes,1,opt,name=domain,proto3" json:"domain,omitempty"`
 	Verified        bool                   `protobuf:"varint,2,opt,name=verified,proto3" json:"verified,omitempty"`
 	AlreadyVerified bool                   `protobuf:"varint,3,opt,name=already_verified,json=alreadyVerified,proto3" json:"already_verified,omitempty"`
 	Conflict        bool                   `protobuf:"varint,4,opt,name=conflict,proto3" json:"conflict,omitempty"`
-	CnameHost       string                 `protobuf:"bytes,5,opt,name=cname_host,json=cnameHost,proto3" json:"cname_host,omitempty"`
-	CnameTarget     string                 `protobuf:"bytes,6,opt,name=cname_target,json=cnameTarget,proto3" json:"cname_target,omitempty"`
-	ObservedCname   string                 `protobuf:"bytes,7,opt,name=observed_cname,json=observedCname,proto3" json:"observed_cname,omitempty"`
-	Message         string                 `protobuf:"bytes,8,opt,name=message,proto3" json:"message,omitempty"`
+	TxtHost         string                 `protobuf:"bytes,5,opt,name=txt_host,json=txtHost,proto3" json:"txt_host,omitempty"`
+	TxtValue        string                 `protobuf:"bytes,6,opt,name=txt_value,json=txtValue,proto3" json:"txt_value,omitempty"`
+	ObservedTxt     []string               `protobuf:"bytes,7,rep,name=observed_txt,json=observedTxt,proto3" json:"observed_txt,omitempty"`
+	CnameDomain     string                 `protobuf:"bytes,8,opt,name=cname_domain,json=cnameDomain,proto3" json:"cname_domain,omitempty"`
+	Message         string                 `protobuf:"bytes,9,opt,name=message,proto3" json:"message,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -145,23 +154,30 @@ func (x *DomainVerificationItem) GetConflict() bool {
 	return false
 }
 
-func (x *DomainVerificationItem) GetCnameHost() string {
+func (x *DomainVerificationItem) GetTxtHost() string {
 	if x != nil {
-		return x.CnameHost
+		return x.TxtHost
 	}
 	return ""
 }
 
-func (x *DomainVerificationItem) GetCnameTarget() string {
+func (x *DomainVerificationItem) GetTxtValue() string {
 	if x != nil {
-		return x.CnameTarget
+		return x.TxtValue
 	}
 	return ""
 }
 
-func (x *DomainVerificationItem) GetObservedCname() string {
+func (x *DomainVerificationItem) GetObservedTxt() []string {
 	if x != nil {
-		return x.ObservedCname
+		return x.ObservedTxt
+	}
+	return nil
+}
+
+func (x *DomainVerificationItem) GetCnameDomain() string {
+	if x != nil {
+		return x.CnameDomain
 	}
 	return ""
 }
@@ -174,17 +190,18 @@ func (x *DomainVerificationItem) GetMessage() string {
 }
 
 type AuthorizeTunnelResponse struct {
-	state             protoimpl.MessageState    `protogen:"open.v1"`
-	Allowed           bool                      `protobuf:"varint,1,opt,name=allowed,proto3" json:"allowed,omitempty"`
-	HttpStatus        int32                     `protobuf:"varint,2,opt,name=http_status,json=httpStatus,proto3" json:"http_status,omitempty"`
-	ErrorMessage      string                    `protobuf:"bytes,3,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"`
-	UserId            string                    `protobuf:"bytes,4,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
-	GithubLogin       string                    `protobuf:"bytes,5,opt,name=github_login,json=githubLogin,proto3" json:"github_login,omitempty"`
-	Role              string                    `protobuf:"bytes,6,opt,name=role,proto3" json:"role,omitempty"`
-	Domains           []string                  `protobuf:"bytes,7,rep,name=domains,proto3" json:"domains,omitempty"`
-	UnverifiedDomains []*DomainVerificationItem `protobuf:"bytes,8,rep,name=unverified_domains,json=unverifiedDomains,proto3" json:"unverified_domains,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	state              protoimpl.MessageState    `protogen:"open.v1"`
+	Allowed            bool                      `protobuf:"varint,1,opt,name=allowed,proto3" json:"allowed,omitempty"`
+	HttpStatus         int32                     `protobuf:"varint,2,opt,name=http_status,json=httpStatus,proto3" json:"http_status,omitempty"`
+	ErrorMessage       string                    `protobuf:"bytes,3,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"`
+	UserId             string                    `protobuf:"bytes,4,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
+	GithubLogin        string                    `protobuf:"bytes,5,opt,name=github_login,json=githubLogin,proto3" json:"github_login,omitempty"`
+	TokenId            string                    `protobuf:"bytes,6,opt,name=token_id,json=tokenId,proto3" json:"token_id,omitempty"`
+	TokenExpiresAtUnix int64                     `protobuf:"varint,7,opt,name=token_expires_at_unix,json=tokenExpiresAtUnix,proto3" json:"token_expires_at_unix,omitempty"`
+	Domains            []string                  `protobuf:"bytes,8,rep,name=domains,proto3" json:"domains,omitempty"`
+	UnverifiedDomains  []*DomainVerificationItem `protobuf:"bytes,9,rep,name=unverified_domains,json=unverifiedDomains,proto3" json:"unverified_domains,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *AuthorizeTunnelResponse) Reset() {
@@ -252,11 +269,18 @@ func (x *AuthorizeTunnelResponse) GetGithubLogin() string {
 	return ""
 }
 
-func (x *AuthorizeTunnelResponse) GetRole() string {
+func (x *AuthorizeTunnelResponse) GetTokenId() string {
 	if x != nil {
-		return x.Role
+		return x.TokenId
 	}
 	return ""
+}
+
+func (x *AuthorizeTunnelResponse) GetTokenExpiresAtUnix() int64 {
+	if x != nil {
+		return x.TokenExpiresAtUnix
+	}
+	return 0
 }
 
 func (x *AuthorizeTunnelResponse) GetDomains() []string {
@@ -361,11 +385,184 @@ func (x *CheckDomainVerifiedResponse) GetVerified() bool {
 	return false
 }
 
+type ResolveRouteRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Domain        string                 `protobuf:"bytes,1,opt,name=domain,proto3" json:"domain,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResolveRouteRequest) Reset() {
+	*x = ResolveRouteRequest{}
+	mi := &file_control_v1_control_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResolveRouteRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResolveRouteRequest) ProtoMessage() {}
+
+func (x *ResolveRouteRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_control_v1_control_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResolveRouteRequest.ProtoReflect.Descriptor instead.
+func (*ResolveRouteRequest) Descriptor() ([]byte, []int) {
+	return file_control_v1_control_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *ResolveRouteRequest) GetDomain() string {
+	if x != nil {
+		return x.Domain
+	}
+	return ""
+}
+
+type RouteEntry struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Domain        string                 `protobuf:"bytes,1,opt,name=domain,proto3" json:"domain,omitempty"`
+	TunnelId      string                 `protobuf:"bytes,2,opt,name=tunnel_id,json=tunnelId,proto3" json:"tunnel_id,omitempty"`
+	NodeId        string                 `protobuf:"bytes,3,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	NodeGrpcAddr  string                 `protobuf:"bytes,4,opt,name=node_grpc_addr,json=nodeGrpcAddr,proto3" json:"node_grpc_addr,omitempty"`
+	UserId        string                 `protobuf:"bytes,5,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RouteEntry) Reset() {
+	*x = RouteEntry{}
+	mi := &file_control_v1_control_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RouteEntry) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RouteEntry) ProtoMessage() {}
+
+func (x *RouteEntry) ProtoReflect() protoreflect.Message {
+	mi := &file_control_v1_control_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RouteEntry.ProtoReflect.Descriptor instead.
+func (*RouteEntry) Descriptor() ([]byte, []int) {
+	return file_control_v1_control_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *RouteEntry) GetDomain() string {
+	if x != nil {
+		return x.Domain
+	}
+	return ""
+}
+
+func (x *RouteEntry) GetTunnelId() string {
+	if x != nil {
+		return x.TunnelId
+	}
+	return ""
+}
+
+func (x *RouteEntry) GetNodeId() string {
+	if x != nil {
+		return x.NodeId
+	}
+	return ""
+}
+
+func (x *RouteEntry) GetNodeGrpcAddr() string {
+	if x != nil {
+		return x.NodeGrpcAddr
+	}
+	return ""
+}
+
+func (x *RouteEntry) GetUserId() string {
+	if x != nil {
+		return x.UserId
+	}
+	return ""
+}
+
+type ResolveRouteResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Found         bool                   `protobuf:"varint,1,opt,name=found,proto3" json:"found,omitempty"`
+	Route         *RouteEntry            `protobuf:"bytes,2,opt,name=route,proto3" json:"route,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResolveRouteResponse) Reset() {
+	*x = ResolveRouteResponse{}
+	mi := &file_control_v1_control_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResolveRouteResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResolveRouteResponse) ProtoMessage() {}
+
+func (x *ResolveRouteResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_control_v1_control_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResolveRouteResponse.ProtoReflect.Descriptor instead.
+func (*ResolveRouteResponse) Descriptor() ([]byte, []int) {
+	return file_control_v1_control_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *ResolveRouteResponse) GetFound() bool {
+	if x != nil {
+		return x.Found
+	}
+	return false
+}
+
+func (x *ResolveRouteResponse) GetRoute() *RouteEntry {
+	if x != nil {
+		return x.Route
+	}
+	return nil
+}
+
 type NodeEvent struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Types that are valid to be assigned to Event:
 	//
 	//	*NodeEvent_Hello
+	//	*NodeEvent_Heartbeat
 	//	*NodeEvent_TunnelConnected
 	//	*NodeEvent_TunnelDisconnected
 	Event         isNodeEvent_Event `protobuf_oneof:"event"`
@@ -375,7 +572,7 @@ type NodeEvent struct {
 
 func (x *NodeEvent) Reset() {
 	*x = NodeEvent{}
-	mi := &file_control_v1_control_proto_msgTypes[5]
+	mi := &file_control_v1_control_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -387,7 +584,7 @@ func (x *NodeEvent) String() string {
 func (*NodeEvent) ProtoMessage() {}
 
 func (x *NodeEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_control_v1_control_proto_msgTypes[5]
+	mi := &file_control_v1_control_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -400,7 +597,7 @@ func (x *NodeEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeEvent.ProtoReflect.Descriptor instead.
 func (*NodeEvent) Descriptor() ([]byte, []int) {
-	return file_control_v1_control_proto_rawDescGZIP(), []int{5}
+	return file_control_v1_control_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *NodeEvent) GetEvent() isNodeEvent_Event {
@@ -414,6 +611,15 @@ func (x *NodeEvent) GetHello() *NodeHello {
 	if x != nil {
 		if x, ok := x.Event.(*NodeEvent_Hello); ok {
 			return x.Hello
+		}
+	}
+	return nil
+}
+
+func (x *NodeEvent) GetHeartbeat() *NodeHeartbeat {
+	if x != nil {
+		if x, ok := x.Event.(*NodeEvent_Heartbeat); ok {
+			return x.Heartbeat
 		}
 	}
 	return nil
@@ -445,31 +651,39 @@ type NodeEvent_Hello struct {
 	Hello *NodeHello `protobuf:"bytes,1,opt,name=hello,proto3,oneof"`
 }
 
+type NodeEvent_Heartbeat struct {
+	Heartbeat *NodeHeartbeat `protobuf:"bytes,2,opt,name=heartbeat,proto3,oneof"`
+}
+
 type NodeEvent_TunnelConnected struct {
-	TunnelConnected *TunnelConnected `protobuf:"bytes,2,opt,name=tunnel_connected,json=tunnelConnected,proto3,oneof"`
+	TunnelConnected *TunnelConnected `protobuf:"bytes,3,opt,name=tunnel_connected,json=tunnelConnected,proto3,oneof"`
 }
 
 type NodeEvent_TunnelDisconnected struct {
-	TunnelDisconnected *TunnelDisconnected `protobuf:"bytes,3,opt,name=tunnel_disconnected,json=tunnelDisconnected,proto3,oneof"`
+	TunnelDisconnected *TunnelDisconnected `protobuf:"bytes,4,opt,name=tunnel_disconnected,json=tunnelDisconnected,proto3,oneof"`
 }
 
 func (*NodeEvent_Hello) isNodeEvent_Event() {}
+
+func (*NodeEvent_Heartbeat) isNodeEvent_Event() {}
 
 func (*NodeEvent_TunnelConnected) isNodeEvent_Event() {}
 
 func (*NodeEvent_TunnelDisconnected) isNodeEvent_Event() {}
 
 type NodeHello struct {
-	state           protoimpl.MessageState `protogen:"open.v1"`
-	NodeId          string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	TunnelPublicUrl string                 `protobuf:"bytes,2,opt,name=tunnel_public_url,json=tunnelPublicUrl,proto3" json:"tunnel_public_url,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	NodeId            string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	TunnelPublicUrl   string                 `protobuf:"bytes,2,opt,name=tunnel_public_url,json=tunnelPublicUrl,proto3" json:"tunnel_public_url,omitempty"`
+	GrpcAdvertiseAddr string                 `protobuf:"bytes,3,opt,name=grpc_advertise_addr,json=grpcAdvertiseAddr,proto3" json:"grpc_advertise_addr,omitempty"`
+	CnameDomain       string                 `protobuf:"bytes,4,opt,name=cname_domain,json=cnameDomain,proto3" json:"cname_domain,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *NodeHello) Reset() {
 	*x = NodeHello{}
-	mi := &file_control_v1_control_proto_msgTypes[6]
+	mi := &file_control_v1_control_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -481,7 +695,7 @@ func (x *NodeHello) String() string {
 func (*NodeHello) ProtoMessage() {}
 
 func (x *NodeHello) ProtoReflect() protoreflect.Message {
-	mi := &file_control_v1_control_proto_msgTypes[6]
+	mi := &file_control_v1_control_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -494,7 +708,7 @@ func (x *NodeHello) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeHello.ProtoReflect.Descriptor instead.
 func (*NodeHello) Descriptor() ([]byte, []int) {
-	return file_control_v1_control_proto_rawDescGZIP(), []int{6}
+	return file_control_v1_control_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *NodeHello) GetNodeId() string {
@@ -511,21 +725,97 @@ func (x *NodeHello) GetTunnelPublicUrl() string {
 	return ""
 }
 
+func (x *NodeHello) GetGrpcAdvertiseAddr() string {
+	if x != nil {
+		return x.GrpcAdvertiseAddr
+	}
+	return ""
+}
+
+func (x *NodeHello) GetCnameDomain() string {
+	if x != nil {
+		return x.CnameDomain
+	}
+	return ""
+}
+
+type NodeHeartbeat struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	ActiveTunnels int32                  `protobuf:"varint,2,opt,name=active_tunnels,json=activeTunnels,proto3" json:"active_tunnels,omitempty"`
+	TimestampUnix int64                  `protobuf:"varint,3,opt,name=timestamp_unix,json=timestampUnix,proto3" json:"timestamp_unix,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *NodeHeartbeat) Reset() {
+	*x = NodeHeartbeat{}
+	mi := &file_control_v1_control_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NodeHeartbeat) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NodeHeartbeat) ProtoMessage() {}
+
+func (x *NodeHeartbeat) ProtoReflect() protoreflect.Message {
+	mi := &file_control_v1_control_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NodeHeartbeat.ProtoReflect.Descriptor instead.
+func (*NodeHeartbeat) Descriptor() ([]byte, []int) {
+	return file_control_v1_control_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *NodeHeartbeat) GetNodeId() string {
+	if x != nil {
+		return x.NodeId
+	}
+	return ""
+}
+
+func (x *NodeHeartbeat) GetActiveTunnels() int32 {
+	if x != nil {
+		return x.ActiveTunnels
+	}
+	return 0
+}
+
+func (x *NodeHeartbeat) GetTimestampUnix() int64 {
+	if x != nil {
+		return x.TimestampUnix
+	}
+	return 0
+}
+
 type TunnelConnected struct {
-	state           protoimpl.MessageState `protogen:"open.v1"`
-	TunnelId        string                 `protobuf:"bytes,1,opt,name=tunnel_id,json=tunnelId,proto3" json:"tunnel_id,omitempty"`
-	NodeId          string                 `protobuf:"bytes,2,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	UserId          string                 `protobuf:"bytes,3,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
-	GithubLogin     string                 `protobuf:"bytes,4,opt,name=github_login,json=githubLogin,proto3" json:"github_login,omitempty"`
-	Domains         []string               `protobuf:"bytes,5,rep,name=domains,proto3" json:"domains,omitempty"`
-	ConnectedAtUnix int64                  `protobuf:"varint,6,opt,name=connected_at_unix,json=connectedAtUnix,proto3" json:"connected_at_unix,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	TunnelId           string                 `protobuf:"bytes,1,opt,name=tunnel_id,json=tunnelId,proto3" json:"tunnel_id,omitempty"`
+	NodeId             string                 `protobuf:"bytes,2,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	UserId             string                 `protobuf:"bytes,3,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
+	GithubLogin        string                 `protobuf:"bytes,4,opt,name=github_login,json=githubLogin,proto3" json:"github_login,omitempty"`
+	TokenId            string                 `protobuf:"bytes,5,opt,name=token_id,json=tokenId,proto3" json:"token_id,omitempty"`
+	TokenExpiresAtUnix int64                  `protobuf:"varint,6,opt,name=token_expires_at_unix,json=tokenExpiresAtUnix,proto3" json:"token_expires_at_unix,omitempty"`
+	Domains            []string               `protobuf:"bytes,7,rep,name=domains,proto3" json:"domains,omitempty"`
+	ConnectedAtUnix    int64                  `protobuf:"varint,8,opt,name=connected_at_unix,json=connectedAtUnix,proto3" json:"connected_at_unix,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *TunnelConnected) Reset() {
 	*x = TunnelConnected{}
-	mi := &file_control_v1_control_proto_msgTypes[7]
+	mi := &file_control_v1_control_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -537,7 +827,7 @@ func (x *TunnelConnected) String() string {
 func (*TunnelConnected) ProtoMessage() {}
 
 func (x *TunnelConnected) ProtoReflect() protoreflect.Message {
-	mi := &file_control_v1_control_proto_msgTypes[7]
+	mi := &file_control_v1_control_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -550,7 +840,7 @@ func (x *TunnelConnected) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TunnelConnected.ProtoReflect.Descriptor instead.
 func (*TunnelConnected) Descriptor() ([]byte, []int) {
-	return file_control_v1_control_proto_rawDescGZIP(), []int{7}
+	return file_control_v1_control_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *TunnelConnected) GetTunnelId() string {
@@ -581,6 +871,20 @@ func (x *TunnelConnected) GetGithubLogin() string {
 	return ""
 }
 
+func (x *TunnelConnected) GetTokenId() string {
+	if x != nil {
+		return x.TokenId
+	}
+	return ""
+}
+
+func (x *TunnelConnected) GetTokenExpiresAtUnix() int64 {
+	if x != nil {
+		return x.TokenExpiresAtUnix
+	}
+	return 0
+}
+
 func (x *TunnelConnected) GetDomains() []string {
 	if x != nil {
 		return x.Domains
@@ -605,7 +909,7 @@ type TunnelDisconnected struct {
 
 func (x *TunnelDisconnected) Reset() {
 	*x = TunnelDisconnected{}
-	mi := &file_control_v1_control_proto_msgTypes[8]
+	mi := &file_control_v1_control_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -617,7 +921,7 @@ func (x *TunnelDisconnected) String() string {
 func (*TunnelDisconnected) ProtoMessage() {}
 
 func (x *TunnelDisconnected) ProtoReflect() protoreflect.Message {
-	mi := &file_control_v1_control_proto_msgTypes[8]
+	mi := &file_control_v1_control_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -630,7 +934,7 @@ func (x *TunnelDisconnected) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TunnelDisconnected.ProtoReflect.Descriptor instead.
 func (*TunnelDisconnected) Descriptor() ([]byte, []int) {
-	return file_control_v1_control_proto_rawDescGZIP(), []int{8}
+	return file_control_v1_control_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *TunnelDisconnected) GetTunnelId() string {
@@ -653,7 +957,11 @@ type ControllerCommand struct {
 	//
 	//	*ControllerCommand_DisconnectTunnel
 	//	*ControllerCommand_DisconnectUser
+	//	*ControllerCommand_DisconnectToken
 	//	*ControllerCommand_RemoveDomain
+	//	*ControllerCommand_RouteSnapshot
+	//	*ControllerCommand_RouteUpsert
+	//	*ControllerCommand_RouteDelete
 	Command       isControllerCommand_Command `protobuf_oneof:"command"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -661,7 +969,7 @@ type ControllerCommand struct {
 
 func (x *ControllerCommand) Reset() {
 	*x = ControllerCommand{}
-	mi := &file_control_v1_control_proto_msgTypes[9]
+	mi := &file_control_v1_control_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -673,7 +981,7 @@ func (x *ControllerCommand) String() string {
 func (*ControllerCommand) ProtoMessage() {}
 
 func (x *ControllerCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_control_v1_control_proto_msgTypes[9]
+	mi := &file_control_v1_control_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -686,7 +994,7 @@ func (x *ControllerCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ControllerCommand.ProtoReflect.Descriptor instead.
 func (*ControllerCommand) Descriptor() ([]byte, []int) {
-	return file_control_v1_control_proto_rawDescGZIP(), []int{9}
+	return file_control_v1_control_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *ControllerCommand) GetCommand() isControllerCommand_Command {
@@ -714,10 +1022,46 @@ func (x *ControllerCommand) GetDisconnectUser() *DisconnectUserCommand {
 	return nil
 }
 
+func (x *ControllerCommand) GetDisconnectToken() *DisconnectTokenCommand {
+	if x != nil {
+		if x, ok := x.Command.(*ControllerCommand_DisconnectToken); ok {
+			return x.DisconnectToken
+		}
+	}
+	return nil
+}
+
 func (x *ControllerCommand) GetRemoveDomain() *RemoveDomainCommand {
 	if x != nil {
 		if x, ok := x.Command.(*ControllerCommand_RemoveDomain); ok {
 			return x.RemoveDomain
+		}
+	}
+	return nil
+}
+
+func (x *ControllerCommand) GetRouteSnapshot() *RouteSnapshotCommand {
+	if x != nil {
+		if x, ok := x.Command.(*ControllerCommand_RouteSnapshot); ok {
+			return x.RouteSnapshot
+		}
+	}
+	return nil
+}
+
+func (x *ControllerCommand) GetRouteUpsert() *RouteUpsertCommand {
+	if x != nil {
+		if x, ok := x.Command.(*ControllerCommand_RouteUpsert); ok {
+			return x.RouteUpsert
+		}
+	}
+	return nil
+}
+
+func (x *ControllerCommand) GetRouteDelete() *RouteDeleteCommand {
+	if x != nil {
+		if x, ok := x.Command.(*ControllerCommand_RouteDelete); ok {
+			return x.RouteDelete
 		}
 	}
 	return nil
@@ -735,15 +1079,39 @@ type ControllerCommand_DisconnectUser struct {
 	DisconnectUser *DisconnectUserCommand `protobuf:"bytes,2,opt,name=disconnect_user,json=disconnectUser,proto3,oneof"`
 }
 
+type ControllerCommand_DisconnectToken struct {
+	DisconnectToken *DisconnectTokenCommand `protobuf:"bytes,3,opt,name=disconnect_token,json=disconnectToken,proto3,oneof"`
+}
+
 type ControllerCommand_RemoveDomain struct {
-	RemoveDomain *RemoveDomainCommand `protobuf:"bytes,3,opt,name=remove_domain,json=removeDomain,proto3,oneof"`
+	RemoveDomain *RemoveDomainCommand `protobuf:"bytes,4,opt,name=remove_domain,json=removeDomain,proto3,oneof"`
+}
+
+type ControllerCommand_RouteSnapshot struct {
+	RouteSnapshot *RouteSnapshotCommand `protobuf:"bytes,5,opt,name=route_snapshot,json=routeSnapshot,proto3,oneof"`
+}
+
+type ControllerCommand_RouteUpsert struct {
+	RouteUpsert *RouteUpsertCommand `protobuf:"bytes,6,opt,name=route_upsert,json=routeUpsert,proto3,oneof"`
+}
+
+type ControllerCommand_RouteDelete struct {
+	RouteDelete *RouteDeleteCommand `protobuf:"bytes,7,opt,name=route_delete,json=routeDelete,proto3,oneof"`
 }
 
 func (*ControllerCommand_DisconnectTunnel) isControllerCommand_Command() {}
 
 func (*ControllerCommand_DisconnectUser) isControllerCommand_Command() {}
 
+func (*ControllerCommand_DisconnectToken) isControllerCommand_Command() {}
+
 func (*ControllerCommand_RemoveDomain) isControllerCommand_Command() {}
+
+func (*ControllerCommand_RouteSnapshot) isControllerCommand_Command() {}
+
+func (*ControllerCommand_RouteUpsert) isControllerCommand_Command() {}
+
+func (*ControllerCommand_RouteDelete) isControllerCommand_Command() {}
 
 type DisconnectTunnelCommand struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -754,7 +1122,7 @@ type DisconnectTunnelCommand struct {
 
 func (x *DisconnectTunnelCommand) Reset() {
 	*x = DisconnectTunnelCommand{}
-	mi := &file_control_v1_control_proto_msgTypes[10]
+	mi := &file_control_v1_control_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -766,7 +1134,7 @@ func (x *DisconnectTunnelCommand) String() string {
 func (*DisconnectTunnelCommand) ProtoMessage() {}
 
 func (x *DisconnectTunnelCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_control_v1_control_proto_msgTypes[10]
+	mi := &file_control_v1_control_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -779,7 +1147,7 @@ func (x *DisconnectTunnelCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DisconnectTunnelCommand.ProtoReflect.Descriptor instead.
 func (*DisconnectTunnelCommand) Descriptor() ([]byte, []int) {
-	return file_control_v1_control_proto_rawDescGZIP(), []int{10}
+	return file_control_v1_control_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *DisconnectTunnelCommand) GetTunnelId() string {
@@ -798,7 +1166,7 @@ type DisconnectUserCommand struct {
 
 func (x *DisconnectUserCommand) Reset() {
 	*x = DisconnectUserCommand{}
-	mi := &file_control_v1_control_proto_msgTypes[11]
+	mi := &file_control_v1_control_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -810,7 +1178,7 @@ func (x *DisconnectUserCommand) String() string {
 func (*DisconnectUserCommand) ProtoMessage() {}
 
 func (x *DisconnectUserCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_control_v1_control_proto_msgTypes[11]
+	mi := &file_control_v1_control_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -823,12 +1191,56 @@ func (x *DisconnectUserCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DisconnectUserCommand.ProtoReflect.Descriptor instead.
 func (*DisconnectUserCommand) Descriptor() ([]byte, []int) {
-	return file_control_v1_control_proto_rawDescGZIP(), []int{11}
+	return file_control_v1_control_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *DisconnectUserCommand) GetUserId() string {
 	if x != nil {
 		return x.UserId
+	}
+	return ""
+}
+
+type DisconnectTokenCommand struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	TokenId       string                 `protobuf:"bytes,1,opt,name=token_id,json=tokenId,proto3" json:"token_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DisconnectTokenCommand) Reset() {
+	*x = DisconnectTokenCommand{}
+	mi := &file_control_v1_control_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DisconnectTokenCommand) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DisconnectTokenCommand) ProtoMessage() {}
+
+func (x *DisconnectTokenCommand) ProtoReflect() protoreflect.Message {
+	mi := &file_control_v1_control_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DisconnectTokenCommand.ProtoReflect.Descriptor instead.
+func (*DisconnectTokenCommand) Descriptor() ([]byte, []int) {
+	return file_control_v1_control_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *DisconnectTokenCommand) GetTokenId() string {
+	if x != nil {
+		return x.TokenId
 	}
 	return ""
 }
@@ -842,7 +1254,7 @@ type RemoveDomainCommand struct {
 
 func (x *RemoveDomainCommand) Reset() {
 	*x = RemoveDomainCommand{}
-	mi := &file_control_v1_control_proto_msgTypes[12]
+	mi := &file_control_v1_control_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -854,7 +1266,7 @@ func (x *RemoveDomainCommand) String() string {
 func (*RemoveDomainCommand) ProtoMessage() {}
 
 func (x *RemoveDomainCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_control_v1_control_proto_msgTypes[12]
+	mi := &file_control_v1_control_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -867,7 +1279,7 @@ func (x *RemoveDomainCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoveDomainCommand.ProtoReflect.Descriptor instead.
 func (*RemoveDomainCommand) Descriptor() ([]byte, []int) {
-	return file_control_v1_control_proto_rawDescGZIP(), []int{12}
+	return file_control_v1_control_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *RemoveDomainCommand) GetDomain() string {
@@ -877,71 +1289,306 @@ func (x *RemoveDomainCommand) GetDomain() string {
 	return ""
 }
 
+type RouteSnapshotCommand struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Routes        []*RouteEntry          `protobuf:"bytes,1,rep,name=routes,proto3" json:"routes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RouteSnapshotCommand) Reset() {
+	*x = RouteSnapshotCommand{}
+	mi := &file_control_v1_control_proto_msgTypes[18]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RouteSnapshotCommand) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RouteSnapshotCommand) ProtoMessage() {}
+
+func (x *RouteSnapshotCommand) ProtoReflect() protoreflect.Message {
+	mi := &file_control_v1_control_proto_msgTypes[18]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RouteSnapshotCommand.ProtoReflect.Descriptor instead.
+func (*RouteSnapshotCommand) Descriptor() ([]byte, []int) {
+	return file_control_v1_control_proto_rawDescGZIP(), []int{18}
+}
+
+func (x *RouteSnapshotCommand) GetRoutes() []*RouteEntry {
+	if x != nil {
+		return x.Routes
+	}
+	return nil
+}
+
+type RouteUpsertCommand struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Route         *RouteEntry            `protobuf:"bytes,1,opt,name=route,proto3" json:"route,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RouteUpsertCommand) Reset() {
+	*x = RouteUpsertCommand{}
+	mi := &file_control_v1_control_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RouteUpsertCommand) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RouteUpsertCommand) ProtoMessage() {}
+
+func (x *RouteUpsertCommand) ProtoReflect() protoreflect.Message {
+	mi := &file_control_v1_control_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RouteUpsertCommand.ProtoReflect.Descriptor instead.
+func (*RouteUpsertCommand) Descriptor() ([]byte, []int) {
+	return file_control_v1_control_proto_rawDescGZIP(), []int{19}
+}
+
+func (x *RouteUpsertCommand) GetRoute() *RouteEntry {
+	if x != nil {
+		return x.Route
+	}
+	return nil
+}
+
+type RouteDeleteCommand struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Domain        string                 `protobuf:"bytes,1,opt,name=domain,proto3" json:"domain,omitempty"`
+	TunnelId      string                 `protobuf:"bytes,2,opt,name=tunnel_id,json=tunnelId,proto3" json:"tunnel_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RouteDeleteCommand) Reset() {
+	*x = RouteDeleteCommand{}
+	mi := &file_control_v1_control_proto_msgTypes[20]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RouteDeleteCommand) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RouteDeleteCommand) ProtoMessage() {}
+
+func (x *RouteDeleteCommand) ProtoReflect() protoreflect.Message {
+	mi := &file_control_v1_control_proto_msgTypes[20]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RouteDeleteCommand.ProtoReflect.Descriptor instead.
+func (*RouteDeleteCommand) Descriptor() ([]byte, []int) {
+	return file_control_v1_control_proto_rawDescGZIP(), []int{20}
+}
+
+func (x *RouteDeleteCommand) GetDomain() string {
+	if x != nil {
+		return x.Domain
+	}
+	return ""
+}
+
+func (x *RouteDeleteCommand) GetTunnelId() string {
+	if x != nil {
+		return x.TunnelId
+	}
+	return ""
+}
+
+type ProxyChunk struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Domain        string                 `protobuf:"bytes,1,opt,name=domain,proto3" json:"domain,omitempty"`
+	Data          []byte                 `protobuf:"bytes,2,opt,name=data,proto3" json:"data,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ProxyChunk) Reset() {
+	*x = ProxyChunk{}
+	mi := &file_control_v1_control_proto_msgTypes[21]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ProxyChunk) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ProxyChunk) ProtoMessage() {}
+
+func (x *ProxyChunk) ProtoReflect() protoreflect.Message {
+	mi := &file_control_v1_control_proto_msgTypes[21]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ProxyChunk.ProtoReflect.Descriptor instead.
+func (*ProxyChunk) Descriptor() ([]byte, []int) {
+	return file_control_v1_control_proto_rawDescGZIP(), []int{21}
+}
+
+func (x *ProxyChunk) GetDomain() string {
+	if x != nil {
+		return x.Domain
+	}
+	return ""
+}
+
+func (x *ProxyChunk) GetData() []byte {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
 var File_control_v1_control_proto protoreflect.FileDescriptor
 
 const file_control_v1_control_proto_rawDesc = "" +
 	"\n" +
-	"\x18control/v1/control.proto\x12\x15freetunnel.control.v1\"U\n" +
+	"\x18control/v1/control.proto\x12\x15freetunnel.control.v1\"n\n" +
 	"\x16AuthorizeTunnelRequest\x12!\n" +
 	"\fbearer_token\x18\x01 \x01(\tR\vbearerToken\x12\x18\n" +
-	"\adomains\x18\x02 \x03(\tR\adomains\"\x96\x02\n" +
+	"\adomains\x18\x02 \x03(\tR\adomains\x12\x17\n" +
+	"\anode_id\x18\x03 \x01(\tR\x06nodeId\"\xab\x02\n" +
 	"\x16DomainVerificationItem\x12\x16\n" +
 	"\x06domain\x18\x01 \x01(\tR\x06domain\x12\x1a\n" +
 	"\bverified\x18\x02 \x01(\bR\bverified\x12)\n" +
 	"\x10already_verified\x18\x03 \x01(\bR\x0falreadyVerified\x12\x1a\n" +
-	"\bconflict\x18\x04 \x01(\bR\bconflict\x12\x1d\n" +
-	"\n" +
-	"cname_host\x18\x05 \x01(\tR\tcnameHost\x12!\n" +
-	"\fcname_target\x18\x06 \x01(\tR\vcnameTarget\x12%\n" +
-	"\x0eobserved_cname\x18\a \x01(\tR\robservedCname\x12\x18\n" +
-	"\amessage\x18\b \x01(\tR\amessage\"\xc1\x02\n" +
+	"\bconflict\x18\x04 \x01(\bR\bconflict\x12\x19\n" +
+	"\btxt_host\x18\x05 \x01(\tR\atxtHost\x12\x1b\n" +
+	"\ttxt_value\x18\x06 \x01(\tR\btxtValue\x12!\n" +
+	"\fobserved_txt\x18\a \x03(\tR\vobservedTxt\x12!\n" +
+	"\fcname_domain\x18\b \x01(\tR\vcnameDomain\x12\x18\n" +
+	"\amessage\x18\t \x01(\tR\amessage\"\xfb\x02\n" +
 	"\x17AuthorizeTunnelResponse\x12\x18\n" +
 	"\aallowed\x18\x01 \x01(\bR\aallowed\x12\x1f\n" +
 	"\vhttp_status\x18\x02 \x01(\x05R\n" +
 	"httpStatus\x12#\n" +
 	"\rerror_message\x18\x03 \x01(\tR\ferrorMessage\x12\x17\n" +
 	"\auser_id\x18\x04 \x01(\tR\x06userId\x12!\n" +
-	"\fgithub_login\x18\x05 \x01(\tR\vgithubLogin\x12\x12\n" +
-	"\x04role\x18\x06 \x01(\tR\x04role\x12\x18\n" +
-	"\adomains\x18\a \x03(\tR\adomains\x12\\\n" +
-	"\x12unverified_domains\x18\b \x03(\v2-.freetunnel.control.v1.DomainVerificationItemR\x11unverifiedDomains\"4\n" +
+	"\fgithub_login\x18\x05 \x01(\tR\vgithubLogin\x12\x19\n" +
+	"\btoken_id\x18\x06 \x01(\tR\atokenId\x121\n" +
+	"\x15token_expires_at_unix\x18\a \x01(\x03R\x12tokenExpiresAtUnix\x12\x18\n" +
+	"\adomains\x18\b \x03(\tR\adomains\x12\\\n" +
+	"\x12unverified_domains\x18\t \x03(\v2-.freetunnel.control.v1.DomainVerificationItemR\x11unverifiedDomains\"4\n" +
 	"\x1aCheckDomainVerifiedRequest\x12\x16\n" +
 	"\x06domain\x18\x01 \x01(\tR\x06domain\"9\n" +
 	"\x1bCheckDomainVerifiedResponse\x12\x1a\n" +
-	"\bverified\x18\x01 \x01(\bR\bverified\"\x81\x02\n" +
+	"\bverified\x18\x01 \x01(\bR\bverified\"-\n" +
+	"\x13ResolveRouteRequest\x12\x16\n" +
+	"\x06domain\x18\x01 \x01(\tR\x06domain\"\x99\x01\n" +
+	"\n" +
+	"RouteEntry\x12\x16\n" +
+	"\x06domain\x18\x01 \x01(\tR\x06domain\x12\x1b\n" +
+	"\ttunnel_id\x18\x02 \x01(\tR\btunnelId\x12\x17\n" +
+	"\anode_id\x18\x03 \x01(\tR\x06nodeId\x12$\n" +
+	"\x0enode_grpc_addr\x18\x04 \x01(\tR\fnodeGrpcAddr\x12\x17\n" +
+	"\auser_id\x18\x05 \x01(\tR\x06userId\"e\n" +
+	"\x14ResolveRouteResponse\x12\x14\n" +
+	"\x05found\x18\x01 \x01(\bR\x05found\x127\n" +
+	"\x05route\x18\x02 \x01(\v2!.freetunnel.control.v1.RouteEntryR\x05route\"\xc7\x02\n" +
 	"\tNodeEvent\x128\n" +
-	"\x05hello\x18\x01 \x01(\v2 .freetunnel.control.v1.NodeHelloH\x00R\x05hello\x12S\n" +
-	"\x10tunnel_connected\x18\x02 \x01(\v2&.freetunnel.control.v1.TunnelConnectedH\x00R\x0ftunnelConnected\x12\\\n" +
-	"\x13tunnel_disconnected\x18\x03 \x01(\v2).freetunnel.control.v1.TunnelDisconnectedH\x00R\x12tunnelDisconnectedB\a\n" +
-	"\x05event\"P\n" +
+	"\x05hello\x18\x01 \x01(\v2 .freetunnel.control.v1.NodeHelloH\x00R\x05hello\x12D\n" +
+	"\theartbeat\x18\x02 \x01(\v2$.freetunnel.control.v1.NodeHeartbeatH\x00R\theartbeat\x12S\n" +
+	"\x10tunnel_connected\x18\x03 \x01(\v2&.freetunnel.control.v1.TunnelConnectedH\x00R\x0ftunnelConnected\x12\\\n" +
+	"\x13tunnel_disconnected\x18\x04 \x01(\v2).freetunnel.control.v1.TunnelDisconnectedH\x00R\x12tunnelDisconnectedB\a\n" +
+	"\x05event\"\xa3\x01\n" +
 	"\tNodeHello\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12*\n" +
-	"\x11tunnel_public_url\x18\x02 \x01(\tR\x0ftunnelPublicUrl\"\xc9\x01\n" +
+	"\x11tunnel_public_url\x18\x02 \x01(\tR\x0ftunnelPublicUrl\x12.\n" +
+	"\x13grpc_advertise_addr\x18\x03 \x01(\tR\x11grpcAdvertiseAddr\x12!\n" +
+	"\fcname_domain\x18\x04 \x01(\tR\vcnameDomain\"v\n" +
+	"\rNodeHeartbeat\x12\x17\n" +
+	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12%\n" +
+	"\x0eactive_tunnels\x18\x02 \x01(\x05R\ractiveTunnels\x12%\n" +
+	"\x0etimestamp_unix\x18\x03 \x01(\x03R\rtimestampUnix\"\x97\x02\n" +
 	"\x0fTunnelConnected\x12\x1b\n" +
 	"\ttunnel_id\x18\x01 \x01(\tR\btunnelId\x12\x17\n" +
 	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x12\x17\n" +
 	"\auser_id\x18\x03 \x01(\tR\x06userId\x12!\n" +
-	"\fgithub_login\x18\x04 \x01(\tR\vgithubLogin\x12\x18\n" +
-	"\adomains\x18\x05 \x03(\tR\adomains\x12*\n" +
-	"\x11connected_at_unix\x18\x06 \x01(\x03R\x0fconnectedAtUnix\"J\n" +
+	"\fgithub_login\x18\x04 \x01(\tR\vgithubLogin\x12\x19\n" +
+	"\btoken_id\x18\x05 \x01(\tR\atokenId\x121\n" +
+	"\x15token_expires_at_unix\x18\x06 \x01(\x03R\x12tokenExpiresAtUnix\x12\x18\n" +
+	"\adomains\x18\a \x03(\tR\adomains\x12*\n" +
+	"\x11connected_at_unix\x18\b \x01(\x03R\x0fconnectedAtUnix\"J\n" +
 	"\x12TunnelDisconnected\x12\x1b\n" +
 	"\ttunnel_id\x18\x01 \x01(\tR\btunnelId\x12\x17\n" +
-	"\anode_id\x18\x02 \x01(\tR\x06nodeId\"\xa9\x02\n" +
+	"\anode_id\x18\x02 \x01(\tR\x06nodeId\"\xfb\x04\n" +
 	"\x11ControllerCommand\x12]\n" +
 	"\x11disconnect_tunnel\x18\x01 \x01(\v2..freetunnel.control.v1.DisconnectTunnelCommandH\x00R\x10disconnectTunnel\x12W\n" +
-	"\x0fdisconnect_user\x18\x02 \x01(\v2,.freetunnel.control.v1.DisconnectUserCommandH\x00R\x0edisconnectUser\x12Q\n" +
-	"\rremove_domain\x18\x03 \x01(\v2*.freetunnel.control.v1.RemoveDomainCommandH\x00R\fremoveDomainB\t\n" +
+	"\x0fdisconnect_user\x18\x02 \x01(\v2,.freetunnel.control.v1.DisconnectUserCommandH\x00R\x0edisconnectUser\x12Z\n" +
+	"\x10disconnect_token\x18\x03 \x01(\v2-.freetunnel.control.v1.DisconnectTokenCommandH\x00R\x0fdisconnectToken\x12Q\n" +
+	"\rremove_domain\x18\x04 \x01(\v2*.freetunnel.control.v1.RemoveDomainCommandH\x00R\fremoveDomain\x12T\n" +
+	"\x0eroute_snapshot\x18\x05 \x01(\v2+.freetunnel.control.v1.RouteSnapshotCommandH\x00R\rrouteSnapshot\x12N\n" +
+	"\froute_upsert\x18\x06 \x01(\v2).freetunnel.control.v1.RouteUpsertCommandH\x00R\vrouteUpsert\x12N\n" +
+	"\froute_delete\x18\a \x01(\v2).freetunnel.control.v1.RouteDeleteCommandH\x00R\vrouteDeleteB\t\n" +
 	"\acommand\"6\n" +
 	"\x17DisconnectTunnelCommand\x12\x1b\n" +
 	"\ttunnel_id\x18\x01 \x01(\tR\btunnelId\"0\n" +
 	"\x15DisconnectUserCommand\x12\x17\n" +
-	"\auser_id\x18\x01 \x01(\tR\x06userId\"-\n" +
+	"\auser_id\x18\x01 \x01(\tR\x06userId\"3\n" +
+	"\x16DisconnectTokenCommand\x12\x19\n" +
+	"\btoken_id\x18\x01 \x01(\tR\atokenId\"-\n" +
 	"\x13RemoveDomainCommand\x12\x16\n" +
-	"\x06domain\x18\x01 \x01(\tR\x06domain2\xdf\x02\n" +
+	"\x06domain\x18\x01 \x01(\tR\x06domain\"Q\n" +
+	"\x14RouteSnapshotCommand\x129\n" +
+	"\x06routes\x18\x01 \x03(\v2!.freetunnel.control.v1.RouteEntryR\x06routes\"M\n" +
+	"\x12RouteUpsertCommand\x127\n" +
+	"\x05route\x18\x01 \x01(\v2!.freetunnel.control.v1.RouteEntryR\x05route\"I\n" +
+	"\x12RouteDeleteCommand\x12\x16\n" +
+	"\x06domain\x18\x01 \x01(\tR\x06domain\x12\x1b\n" +
+	"\ttunnel_id\x18\x02 \x01(\tR\btunnelId\"8\n" +
+	"\n" +
+	"ProxyChunk\x12\x16\n" +
+	"\x06domain\x18\x01 \x01(\tR\x06domain\x12\x12\n" +
+	"\x04data\x18\x02 \x01(\fR\x04data2\xc8\x03\n" +
 	"\x0eControlService\x12p\n" +
 	"\x0fAuthorizeTunnel\x12-.freetunnel.control.v1.AuthorizeTunnelRequest\x1a..freetunnel.control.v1.AuthorizeTunnelResponse\x12|\n" +
-	"\x13CheckDomainVerified\x121.freetunnel.control.v1.CheckDomainVerifiedRequest\x1a2.freetunnel.control.v1.CheckDomainVerifiedResponse\x12]\n" +
-	"\vNodeChannel\x12 .freetunnel.control.v1.NodeEvent\x1a(.freetunnel.control.v1.ControllerCommand(\x010\x01B9Z7github.com/tuna2134/FreeTunnel/gen/control/v1;controlv1b\x06proto3"
+	"\x13CheckDomainVerified\x121.freetunnel.control.v1.CheckDomainVerifiedRequest\x1a2.freetunnel.control.v1.CheckDomainVerifiedResponse\x12g\n" +
+	"\fResolveRoute\x12*.freetunnel.control.v1.ResolveRouteRequest\x1a+.freetunnel.control.v1.ResolveRouteResponse\x12]\n" +
+	"\vNodeChannel\x12 .freetunnel.control.v1.NodeEvent\x1a(.freetunnel.control.v1.ControllerCommand(\x010\x012f\n" +
+	"\vEdgeService\x12W\n" +
+	"\vProxyStream\x12!.freetunnel.control.v1.ProxyChunk\x1a!.freetunnel.control.v1.ProxyChunk(\x010\x01B9Z7github.com/tuna2134/FreeTunnel/gen/control/v1;controlv1b\x06proto3"
 
 var (
 	file_control_v1_control_proto_rawDescOnce sync.Once
@@ -955,41 +1602,62 @@ func file_control_v1_control_proto_rawDescGZIP() []byte {
 	return file_control_v1_control_proto_rawDescData
 }
 
-var file_control_v1_control_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
+var file_control_v1_control_proto_msgTypes = make([]protoimpl.MessageInfo, 22)
 var file_control_v1_control_proto_goTypes = []any{
 	(*AuthorizeTunnelRequest)(nil),      // 0: freetunnel.control.v1.AuthorizeTunnelRequest
 	(*DomainVerificationItem)(nil),      // 1: freetunnel.control.v1.DomainVerificationItem
 	(*AuthorizeTunnelResponse)(nil),     // 2: freetunnel.control.v1.AuthorizeTunnelResponse
 	(*CheckDomainVerifiedRequest)(nil),  // 3: freetunnel.control.v1.CheckDomainVerifiedRequest
 	(*CheckDomainVerifiedResponse)(nil), // 4: freetunnel.control.v1.CheckDomainVerifiedResponse
-	(*NodeEvent)(nil),                   // 5: freetunnel.control.v1.NodeEvent
-	(*NodeHello)(nil),                   // 6: freetunnel.control.v1.NodeHello
-	(*TunnelConnected)(nil),             // 7: freetunnel.control.v1.TunnelConnected
-	(*TunnelDisconnected)(nil),          // 8: freetunnel.control.v1.TunnelDisconnected
-	(*ControllerCommand)(nil),           // 9: freetunnel.control.v1.ControllerCommand
-	(*DisconnectTunnelCommand)(nil),     // 10: freetunnel.control.v1.DisconnectTunnelCommand
-	(*DisconnectUserCommand)(nil),       // 11: freetunnel.control.v1.DisconnectUserCommand
-	(*RemoveDomainCommand)(nil),         // 12: freetunnel.control.v1.RemoveDomainCommand
+	(*ResolveRouteRequest)(nil),         // 5: freetunnel.control.v1.ResolveRouteRequest
+	(*RouteEntry)(nil),                  // 6: freetunnel.control.v1.RouteEntry
+	(*ResolveRouteResponse)(nil),        // 7: freetunnel.control.v1.ResolveRouteResponse
+	(*NodeEvent)(nil),                   // 8: freetunnel.control.v1.NodeEvent
+	(*NodeHello)(nil),                   // 9: freetunnel.control.v1.NodeHello
+	(*NodeHeartbeat)(nil),               // 10: freetunnel.control.v1.NodeHeartbeat
+	(*TunnelConnected)(nil),             // 11: freetunnel.control.v1.TunnelConnected
+	(*TunnelDisconnected)(nil),          // 12: freetunnel.control.v1.TunnelDisconnected
+	(*ControllerCommand)(nil),           // 13: freetunnel.control.v1.ControllerCommand
+	(*DisconnectTunnelCommand)(nil),     // 14: freetunnel.control.v1.DisconnectTunnelCommand
+	(*DisconnectUserCommand)(nil),       // 15: freetunnel.control.v1.DisconnectUserCommand
+	(*DisconnectTokenCommand)(nil),      // 16: freetunnel.control.v1.DisconnectTokenCommand
+	(*RemoveDomainCommand)(nil),         // 17: freetunnel.control.v1.RemoveDomainCommand
+	(*RouteSnapshotCommand)(nil),        // 18: freetunnel.control.v1.RouteSnapshotCommand
+	(*RouteUpsertCommand)(nil),          // 19: freetunnel.control.v1.RouteUpsertCommand
+	(*RouteDeleteCommand)(nil),          // 20: freetunnel.control.v1.RouteDeleteCommand
+	(*ProxyChunk)(nil),                  // 21: freetunnel.control.v1.ProxyChunk
 }
 var file_control_v1_control_proto_depIdxs = []int32{
 	1,  // 0: freetunnel.control.v1.AuthorizeTunnelResponse.unverified_domains:type_name -> freetunnel.control.v1.DomainVerificationItem
-	6,  // 1: freetunnel.control.v1.NodeEvent.hello:type_name -> freetunnel.control.v1.NodeHello
-	7,  // 2: freetunnel.control.v1.NodeEvent.tunnel_connected:type_name -> freetunnel.control.v1.TunnelConnected
-	8,  // 3: freetunnel.control.v1.NodeEvent.tunnel_disconnected:type_name -> freetunnel.control.v1.TunnelDisconnected
-	10, // 4: freetunnel.control.v1.ControllerCommand.disconnect_tunnel:type_name -> freetunnel.control.v1.DisconnectTunnelCommand
-	11, // 5: freetunnel.control.v1.ControllerCommand.disconnect_user:type_name -> freetunnel.control.v1.DisconnectUserCommand
-	12, // 6: freetunnel.control.v1.ControllerCommand.remove_domain:type_name -> freetunnel.control.v1.RemoveDomainCommand
-	0,  // 7: freetunnel.control.v1.ControlService.AuthorizeTunnel:input_type -> freetunnel.control.v1.AuthorizeTunnelRequest
-	3,  // 8: freetunnel.control.v1.ControlService.CheckDomainVerified:input_type -> freetunnel.control.v1.CheckDomainVerifiedRequest
-	5,  // 9: freetunnel.control.v1.ControlService.NodeChannel:input_type -> freetunnel.control.v1.NodeEvent
-	2,  // 10: freetunnel.control.v1.ControlService.AuthorizeTunnel:output_type -> freetunnel.control.v1.AuthorizeTunnelResponse
-	4,  // 11: freetunnel.control.v1.ControlService.CheckDomainVerified:output_type -> freetunnel.control.v1.CheckDomainVerifiedResponse
-	9,  // 12: freetunnel.control.v1.ControlService.NodeChannel:output_type -> freetunnel.control.v1.ControllerCommand
-	10, // [10:13] is the sub-list for method output_type
-	7,  // [7:10] is the sub-list for method input_type
-	7,  // [7:7] is the sub-list for extension type_name
-	7,  // [7:7] is the sub-list for extension extendee
-	0,  // [0:7] is the sub-list for field type_name
+	6,  // 1: freetunnel.control.v1.ResolveRouteResponse.route:type_name -> freetunnel.control.v1.RouteEntry
+	9,  // 2: freetunnel.control.v1.NodeEvent.hello:type_name -> freetunnel.control.v1.NodeHello
+	10, // 3: freetunnel.control.v1.NodeEvent.heartbeat:type_name -> freetunnel.control.v1.NodeHeartbeat
+	11, // 4: freetunnel.control.v1.NodeEvent.tunnel_connected:type_name -> freetunnel.control.v1.TunnelConnected
+	12, // 5: freetunnel.control.v1.NodeEvent.tunnel_disconnected:type_name -> freetunnel.control.v1.TunnelDisconnected
+	14, // 6: freetunnel.control.v1.ControllerCommand.disconnect_tunnel:type_name -> freetunnel.control.v1.DisconnectTunnelCommand
+	15, // 7: freetunnel.control.v1.ControllerCommand.disconnect_user:type_name -> freetunnel.control.v1.DisconnectUserCommand
+	16, // 8: freetunnel.control.v1.ControllerCommand.disconnect_token:type_name -> freetunnel.control.v1.DisconnectTokenCommand
+	17, // 9: freetunnel.control.v1.ControllerCommand.remove_domain:type_name -> freetunnel.control.v1.RemoveDomainCommand
+	18, // 10: freetunnel.control.v1.ControllerCommand.route_snapshot:type_name -> freetunnel.control.v1.RouteSnapshotCommand
+	19, // 11: freetunnel.control.v1.ControllerCommand.route_upsert:type_name -> freetunnel.control.v1.RouteUpsertCommand
+	20, // 12: freetunnel.control.v1.ControllerCommand.route_delete:type_name -> freetunnel.control.v1.RouteDeleteCommand
+	6,  // 13: freetunnel.control.v1.RouteSnapshotCommand.routes:type_name -> freetunnel.control.v1.RouteEntry
+	6,  // 14: freetunnel.control.v1.RouteUpsertCommand.route:type_name -> freetunnel.control.v1.RouteEntry
+	0,  // 15: freetunnel.control.v1.ControlService.AuthorizeTunnel:input_type -> freetunnel.control.v1.AuthorizeTunnelRequest
+	3,  // 16: freetunnel.control.v1.ControlService.CheckDomainVerified:input_type -> freetunnel.control.v1.CheckDomainVerifiedRequest
+	5,  // 17: freetunnel.control.v1.ControlService.ResolveRoute:input_type -> freetunnel.control.v1.ResolveRouteRequest
+	8,  // 18: freetunnel.control.v1.ControlService.NodeChannel:input_type -> freetunnel.control.v1.NodeEvent
+	21, // 19: freetunnel.control.v1.EdgeService.ProxyStream:input_type -> freetunnel.control.v1.ProxyChunk
+	2,  // 20: freetunnel.control.v1.ControlService.AuthorizeTunnel:output_type -> freetunnel.control.v1.AuthorizeTunnelResponse
+	4,  // 21: freetunnel.control.v1.ControlService.CheckDomainVerified:output_type -> freetunnel.control.v1.CheckDomainVerifiedResponse
+	7,  // 22: freetunnel.control.v1.ControlService.ResolveRoute:output_type -> freetunnel.control.v1.ResolveRouteResponse
+	13, // 23: freetunnel.control.v1.ControlService.NodeChannel:output_type -> freetunnel.control.v1.ControllerCommand
+	21, // 24: freetunnel.control.v1.EdgeService.ProxyStream:output_type -> freetunnel.control.v1.ProxyChunk
+	20, // [20:25] is the sub-list for method output_type
+	15, // [15:20] is the sub-list for method input_type
+	15, // [15:15] is the sub-list for extension type_name
+	15, // [15:15] is the sub-list for extension extendee
+	0,  // [0:15] is the sub-list for field type_name
 }
 
 func init() { file_control_v1_control_proto_init() }
@@ -997,15 +1665,20 @@ func file_control_v1_control_proto_init() {
 	if File_control_v1_control_proto != nil {
 		return
 	}
-	file_control_v1_control_proto_msgTypes[5].OneofWrappers = []any{
+	file_control_v1_control_proto_msgTypes[8].OneofWrappers = []any{
 		(*NodeEvent_Hello)(nil),
+		(*NodeEvent_Heartbeat)(nil),
 		(*NodeEvent_TunnelConnected)(nil),
 		(*NodeEvent_TunnelDisconnected)(nil),
 	}
-	file_control_v1_control_proto_msgTypes[9].OneofWrappers = []any{
+	file_control_v1_control_proto_msgTypes[13].OneofWrappers = []any{
 		(*ControllerCommand_DisconnectTunnel)(nil),
 		(*ControllerCommand_DisconnectUser)(nil),
+		(*ControllerCommand_DisconnectToken)(nil),
 		(*ControllerCommand_RemoveDomain)(nil),
+		(*ControllerCommand_RouteSnapshot)(nil),
+		(*ControllerCommand_RouteUpsert)(nil),
+		(*ControllerCommand_RouteDelete)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -1013,9 +1686,9 @@ func file_control_v1_control_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_control_v1_control_proto_rawDesc), len(file_control_v1_control_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   13,
+			NumMessages:   22,
 			NumExtensions: 0,
-			NumServices:   1,
+			NumServices:   2,
 		},
 		GoTypes:           file_control_v1_control_proto_goTypes,
 		DependencyIndexes: file_control_v1_control_proto_depIdxs,

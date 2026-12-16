@@ -30,41 +30,59 @@ var (
 )
 
 type connectedNode struct {
-	id              string
-	tunnelPublicURL string
-	connectedAt     time.Time
-	cmdCh           chan *controlv1.ControllerCommand
+	id                string
+	tunnelPublicURL   string
+	grpcAdvertiseAddr string
+	cnameDomain       string
+	activeTunnels     int
+	connectedAt       time.Time
+	lastHeartbeatAt   time.Time
+	cmdCh             chan *controlv1.ControllerCommand
 }
 
-// ClusterState tracks connected Tunnel Server nodes and live tunnels reported over gRPC.
+// ClusterState tracks all connected Tunnel Server nodes, live tunnels, and the cluster-wide
+// domain routing table synchronized over gRPC NodeChannel.
 type ClusterState struct {
 	mu      sync.RWMutex
 	nodes   map[string]*connectedNode
 	tunnels map[string]api.TunnelInfo
+	routes  map[string]*controlv1.RouteEntry // domain -> current owning Tunnel Server route
 }
 
 func newClusterState() *ClusterState {
 	return &ClusterState{
 		nodes:   make(map[string]*connectedNode),
 		tunnels: make(map[string]api.TunnelInfo),
+		routes:  make(map[string]*controlv1.RouteEntry),
 	}
 }
 
-func (c *ClusterState) registerNode(nodeID, publicURL string) *connectedNode {
+func (c *ClusterState) registerNode(nodeID, publicURL, grpcAdvertiseAddr, cnameDomain string) (*connectedNode, []*controlv1.RouteEntry) {
+	now := time.Now().UTC()
 	n := &connectedNode{
-		id:              nodeID,
-		tunnelPublicURL: strings.TrimRight(strings.TrimSpace(publicURL), "/"),
-		connectedAt:     time.Now().UTC(),
-		cmdCh:           make(chan *controlv1.ControllerCommand, 64),
+		id:                nodeID,
+		tunnelPublicURL:   strings.TrimRight(strings.TrimSpace(publicURL), "/"),
+		grpcAdvertiseAddr: strings.TrimSpace(grpcAdvertiseAddr),
+		cnameDomain:       tunnelfile.NormalizeDomain(cnameDomain),
+		connectedAt:       now,
+		lastHeartbeatAt:   now,
+		cmdCh:             make(chan *controlv1.ControllerCommand, 256),
 	}
 	c.mu.Lock()
 	c.nodes[nodeID] = n
+	snapshot := make([]*controlv1.RouteEntry, 0, len(c.routes))
+	for _, r := range c.routes {
+		snapshot = append(snapshot, cloneRoute(r))
+	}
 	c.mu.Unlock()
-	return n
+	return n, snapshot
 }
 
 func (c *ClusterState) unregisterNode(n *connectedNode) {
 	c.mu.Lock()
+	var deletedRoutes []*controlv1.RouteDeleteCommand
+	var remainingNodes []*connectedNode
+
 	if current, ok := c.nodes[n.id]; ok && current == n {
 		delete(c.nodes, n.id)
 		for tid, t := range c.tunnels {
@@ -72,6 +90,36 @@ func (c *ClusterState) unregisterNode(n *connectedNode) {
 				delete(c.tunnels, tid)
 			}
 		}
+		for domain, r := range c.routes {
+			if r.GetNodeId() == n.id {
+				deletedRoutes = append(deletedRoutes, &controlv1.RouteDeleteCommand{
+					Domain:   domain,
+					TunnelId: r.GetTunnelId(),
+				})
+				delete(c.routes, domain)
+			}
+		}
+	}
+	for _, node := range c.nodes {
+		remainingNodes = append(remainingNodes, node)
+	}
+	c.mu.Unlock()
+
+	for _, del := range deletedRoutes {
+		cmd := &controlv1.ControllerCommand{
+			Command: &controlv1.ControllerCommand_RouteDelete{RouteDelete: del},
+		}
+		for _, node := range remainingNodes {
+			sendCommandNonBlocking(node.cmdCh, cmd)
+		}
+	}
+}
+
+func (c *ClusterState) recordHeartbeat(nodeID string, activeTunnels int, ts time.Time) {
+	c.mu.Lock()
+	if n, ok := c.nodes[nodeID]; ok {
+		n.activeTunnels = activeTunnels
+		n.lastHeartbeatAt = ts
 	}
 	c.mu.Unlock()
 }
@@ -79,28 +127,175 @@ func (c *ClusterState) unregisterNode(n *connectedNode) {
 func (c *ClusterState) upsertTunnel(info api.TunnelInfo) {
 	c.mu.Lock()
 	c.tunnels[info.ID] = info
+	if n, ok := c.nodes[info.NodeID]; ok {
+		n.activeTunnels = c.countNodeTunnelsLocked(info.NodeID)
+	}
+
+	nodeGRPCAddr := ""
+	if n, ok := c.nodes[info.NodeID]; ok {
+		nodeGRPCAddr = n.grpcAdvertiseAddr
+	}
+
+	type staleDetach struct {
+		node   *connectedNode
+		domain string
+	}
+	var staleDetaches []staleDetach
+	var upserted []*controlv1.RouteEntry
+
+	for _, domain := range info.Domains {
+		if prev, exists := c.routes[domain]; exists && prev.GetTunnelId() != info.ID {
+			if prev.GetNodeId() != info.NodeID {
+				if prevNode, ok := c.nodes[prev.GetNodeId()]; ok {
+					staleDetaches = append(staleDetaches, staleDetach{node: prevNode, domain: domain})
+				}
+			}
+		}
+		entry := &controlv1.RouteEntry{
+			Domain:       domain,
+			TunnelId:     info.ID,
+			NodeId:       info.NodeID,
+			NodeGrpcAddr: nodeGRPCAddr,
+			UserId:       info.UserID,
+		}
+		c.routes[domain] = entry
+		upserted = append(upserted, cloneRoute(entry))
+	}
+
+	allNodes := make([]*connectedNode, 0, len(c.nodes))
+	for _, n := range c.nodes {
+		allNodes = append(allNodes, n)
+	}
 	c.mu.Unlock()
+
+	for _, sd := range staleDetaches {
+		sendCommandNonBlocking(sd.node.cmdCh, &controlv1.ControllerCommand{
+			Command: &controlv1.ControllerCommand_RemoveDomain{
+				RemoveDomain: &controlv1.RemoveDomainCommand{Domain: sd.domain},
+			},
+		})
+	}
+	for _, r := range upserted {
+		cmd := &controlv1.ControllerCommand{
+			Command: &controlv1.ControllerCommand_RouteUpsert{
+				RouteUpsert: &controlv1.RouteUpsertCommand{Route: r},
+			},
+		}
+		for _, n := range allNodes {
+			sendCommandNonBlocking(n.cmdCh, cmd)
+		}
+	}
 }
 
 func (c *ClusterState) removeTunnel(tunnelID string) {
 	c.mu.Lock()
+	t, existed := c.tunnels[tunnelID]
 	delete(c.tunnels, tunnelID)
-	c.mu.Unlock()
-}
-
-// DefaultTunnelServerURL returns the public tunnel URL advertised by any connected Tunnel Server node.
-func (c *ClusterState) DefaultTunnelServerURL() string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	var urls []string
-	for _, n := range c.nodes {
-		if n.tunnelPublicURL != "" {
-			urls = append(urls, n.tunnelPublicURL)
+	if existed {
+		if n, ok := c.nodes[t.NodeID]; ok {
+			n.activeTunnels = c.countNodeTunnelsLocked(t.NodeID)
 		}
 	}
-	sort.Strings(urls)
-	if len(urls) > 0 {
-		return urls[0]
+
+	var deletedRoutes []*controlv1.RouteDeleteCommand
+	for domain, r := range c.routes {
+		if r.GetTunnelId() == tunnelID {
+			deletedRoutes = append(deletedRoutes, &controlv1.RouteDeleteCommand{
+				Domain:   domain,
+				TunnelId: tunnelID,
+			})
+			delete(c.routes, domain)
+		}
+	}
+	allNodes := make([]*connectedNode, 0, len(c.nodes))
+	for _, n := range c.nodes {
+		allNodes = append(allNodes, n)
+	}
+	c.mu.Unlock()
+
+	for _, del := range deletedRoutes {
+		cmd := &controlv1.ControllerCommand{
+			Command: &controlv1.ControllerCommand_RouteDelete{RouteDelete: del},
+		}
+		for _, n := range allNodes {
+			sendCommandNonBlocking(n.cmdCh, cmd)
+		}
+	}
+}
+
+func (c *ClusterState) countNodeTunnelsLocked(nodeID string) int {
+	n := 0
+	for _, t := range c.tunnels {
+		if t.NodeID == nodeID {
+			n++
+		}
+	}
+	return n
+}
+
+// ResolveRoute returns the current global route entry for domain.
+func (c *ClusterState) ResolveRoute(domain string) (*controlv1.RouteEntry, bool) {
+	c.mu.RLock()
+	r, ok := c.routes[domain]
+	c.mu.RUnlock()
+	if !ok || r == nil {
+		return nil, false
+	}
+	return cloneRoute(r), true
+}
+
+// ListTunnelServerEndpoints returns all connected Tunnel Server nodes with a public URL,
+// sorted by fewest active tunnels first for balanced multi-server placement & client failover.
+func (c *ClusterState) ListTunnelServerEndpoints() []api.TunnelServerEndpoint {
+	c.mu.RLock()
+	out := make([]api.TunnelServerEndpoint, 0, len(c.nodes))
+	for _, n := range c.nodes {
+		if n.tunnelPublicURL != "" {
+			out = append(out, api.TunnelServerEndpoint{
+				NodeID:        n.id,
+				URL:           n.tunnelPublicURL,
+				CNAMEDomain:   n.cnameDomain,
+				ActiveTunnels: n.activeTunnels,
+			})
+		}
+	}
+	c.mu.RUnlock()
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ActiveTunnels != out[j].ActiveTunnels {
+			return out[i].ActiveTunnels < out[j].ActiveTunnels
+		}
+		return out[i].NodeID < out[j].NodeID
+	})
+	return out
+}
+
+// PickLeastLoadedTunnelServerURL returns the URL of the least-loaded connected Tunnel Server node.
+func (c *ClusterState) PickLeastLoadedTunnelServerURL() string {
+	endpoints := c.ListTunnelServerEndpoints()
+	if len(endpoints) == 0 {
+		return ""
+	}
+	return endpoints[0].URL
+}
+
+// PickCNAMEDomain returns the CNAME target domain advertised by connected Tunnel Server nodes (least-loaded first).
+func (c *ClusterState) PickCNAMEDomain() string {
+	for _, ep := range c.ListTunnelServerEndpoints() {
+		if ep.CNAMEDomain != "" {
+			return ep.CNAMEDomain
+		}
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	var domains []string
+	for _, n := range c.nodes {
+		if n.cnameDomain != "" {
+			domains = append(domains, n.cnameDomain)
+		}
+	}
+	sort.Strings(domains)
+	if len(domains) > 0 {
+		return domains[0]
 	}
 	return ""
 }
@@ -111,9 +306,13 @@ func (c *ClusterState) ListNodes() []api.NodeInfo {
 	out := make([]api.NodeInfo, 0, len(c.nodes))
 	for _, n := range c.nodes {
 		out = append(out, api.NodeInfo{
-			NodeID:          n.id,
-			TunnelPublicURL: n.tunnelPublicURL,
-			ConnectedAt:     n.connectedAt,
+			NodeID:            n.id,
+			TunnelPublicURL:   n.tunnelPublicURL,
+			GRPCAdvertiseAddr: n.grpcAdvertiseAddr,
+			CNAMEDomain:       n.cnameDomain,
+			ActiveTunnels:     n.activeTunnels,
+			ConnectedAt:       n.connectedAt,
+			LastHeartbeatAt:   n.lastHeartbeatAt,
 		})
 	}
 	c.mu.RUnlock()
@@ -121,7 +320,7 @@ func (c *ClusterState) ListNodes() []api.NodeInfo {
 	return out
 }
 
-// ListTunnelsByUser returns live tunnels owned strictly by userID.
+// ListTunnelsByUser returns live tunnels owned strictly by userID across all Tunnel Server nodes.
 func (c *ClusterState) ListTunnelsByUser(userID string) []api.TunnelInfo {
 	c.mu.RLock()
 	out := make([]api.TunnelInfo, 0)
@@ -160,9 +359,9 @@ func (c *ClusterState) DisconnectTunnelByUser(userID, tunnelID string) error {
 		return ErrTunnelForbidden
 	}
 	node := c.nodes[t.NodeID]
-	delete(c.tunnels, tunnelID)
 	c.mu.Unlock()
 
+	c.removeTunnel(tunnelID)
 	if node != nil {
 		sendCommandNonBlocking(node.cmdCh, &controlv1.ControllerCommand{
 			Command: &controlv1.ControllerCommand_DisconnectTunnel{
@@ -182,9 +381,9 @@ func (c *ClusterState) DisconnectTunnelAdmin(tunnelID string) error {
 		return ErrTunnelNotFound
 	}
 	node := c.nodes[t.NodeID]
-	delete(c.tunnels, tunnelID)
 	c.mu.Unlock()
 
+	c.removeTunnel(tunnelID)
 	if node != nil {
 		sendCommandNonBlocking(node.cmdCh, &controlv1.ControllerCommand{
 			Command: &controlv1.ControllerCommand_DisconnectTunnel{
@@ -198,9 +397,10 @@ func (c *ClusterState) DisconnectTunnelAdmin(tunnelID string) error {
 // BroadcastDisconnectUser tells every connected Tunnel Server node to close all tunnels owned by userID.
 func (c *ClusterState) BroadcastDisconnectUser(userID string) {
 	c.mu.Lock()
+	var tunnelIDs []string
 	for tid, t := range c.tunnels {
 		if t.UserID == userID {
-			delete(c.tunnels, tid)
+			tunnelIDs = append(tunnelIDs, tid)
 		}
 	}
 	nodes := make([]*connectedNode, 0, len(c.nodes))
@@ -209,6 +409,9 @@ func (c *ClusterState) BroadcastDisconnectUser(userID string) {
 	}
 	c.mu.Unlock()
 
+	for _, tid := range tunnelIDs {
+		c.removeTunnel(tid)
+	}
 	cmd := &controlv1.ControllerCommand{
 		Command: &controlv1.ControllerCommand_DisconnectUser{
 			DisconnectUser: &controlv1.DisconnectUserCommand{UserId: userID},
@@ -219,22 +422,73 @@ func (c *ClusterState) BroadcastDisconnectUser(userID string) {
 	}
 }
 
-// BroadcastRemoveDomain tells every connected Tunnel Server node to detach domain from active routes.
-func (c *ClusterState) BroadcastRemoveDomain(domain string) {
-	c.mu.RLock()
+// BroadcastDisconnectToken tells every connected Tunnel Server node to close tunnels authenticated with tokenID.
+func (c *ClusterState) BroadcastDisconnectToken(tokenID string) {
+	if tokenID == "" {
+		return
+	}
+	c.mu.Lock()
+	var tunnelIDs []string
+	for tid, t := range c.tunnels {
+		if t.TokenID == tokenID {
+			tunnelIDs = append(tunnelIDs, tid)
+		}
+	}
 	nodes := make([]*connectedNode, 0, len(c.nodes))
 	for _, n := range c.nodes {
 		nodes = append(nodes, n)
 	}
-	c.mu.RUnlock()
+	c.mu.Unlock()
 
+	for _, tid := range tunnelIDs {
+		c.removeTunnel(tid)
+	}
 	cmd := &controlv1.ControllerCommand{
-		Command: &controlv1.ControllerCommand_RemoveDomain{
-			RemoveDomain: &controlv1.RemoveDomainCommand{Domain: domain},
+		Command: &controlv1.ControllerCommand_DisconnectToken{
+			DisconnectToken: &controlv1.DisconnectTokenCommand{TokenId: tokenID},
 		},
 	}
 	for _, n := range nodes {
 		sendCommandNonBlocking(n.cmdCh, cmd)
+	}
+}
+
+// BroadcastRemoveDomain tells every connected Tunnel Server node to detach domain from active routes.
+func (c *ClusterState) BroadcastRemoveDomain(domain string) {
+	c.mu.Lock()
+	delete(c.routes, domain)
+	nodes := make([]*connectedNode, 0, len(c.nodes))
+	for _, n := range c.nodes {
+		nodes = append(nodes, n)
+	}
+	c.mu.Unlock()
+
+	rmCmd := &controlv1.ControllerCommand{
+		Command: &controlv1.ControllerCommand_RemoveDomain{
+			RemoveDomain: &controlv1.RemoveDomainCommand{Domain: domain},
+		},
+	}
+	delRouteCmd := &controlv1.ControllerCommand{
+		Command: &controlv1.ControllerCommand_RouteDelete{
+			RouteDelete: &controlv1.RouteDeleteCommand{Domain: domain},
+		},
+	}
+	for _, n := range nodes {
+		sendCommandNonBlocking(n.cmdCh, rmCmd)
+		sendCommandNonBlocking(n.cmdCh, delRouteCmd)
+	}
+}
+
+func cloneRoute(r *controlv1.RouteEntry) *controlv1.RouteEntry {
+	if r == nil {
+		return nil
+	}
+	return &controlv1.RouteEntry{
+		Domain:       r.GetDomain(),
+		TunnelId:     r.GetTunnelId(),
+		NodeId:       r.GetNodeId(),
+		NodeGrpcAddr: r.GetNodeGrpcAddr(),
+		UserId:       r.GetUserId(),
 	}
 }
 
@@ -322,7 +576,7 @@ func (g *grpcService) AuthorizeTunnel(ctx context.Context, req *controlv1.Author
 		}, nil
 	}
 
-	user, _, err := g.ctrl.store.AuthenticateToken(rawToken)
+	user, tok, err := g.ctrl.store.AuthenticateToken(rawToken)
 	if errors.Is(err, store.ErrTokenExpired) {
 		return &controlv1.AuthorizeTunnelResponse{
 			Allowed:      false,
@@ -385,9 +639,10 @@ func (g *grpcService) AuthorizeTunnel(ctx context.Context, req *controlv1.Author
 				Verified:        st.Verified,
 				AlreadyVerified: st.AlreadyVerified,
 				Conflict:        st.Conflict,
-				CnameHost:       st.CNAMEHost,
-				CnameTarget:     st.CNAMETarget,
-				ObservedCname:   st.ObservedCNAME,
+				TxtHost:         st.TXTHost,
+				TxtValue:        st.TXTValue,
+				ObservedTxt:     st.ObservedTXT,
+				CnameDomain:     st.CNAMEDomain,
 				Message:         st.Message,
 			})
 		}
@@ -402,13 +657,19 @@ func (g *grpcService) AuthorizeTunnel(ctx context.Context, req *controlv1.Author
 		}, nil
 	}
 
+	var expUnix int64
+	if tok != nil && tok.ExpiresAt != nil {
+		expUnix = tok.ExpiresAt.Unix()
+	}
+
 	return &controlv1.AuthorizeTunnelResponse{
-		Allowed:     true,
-		HttpStatus:  http.StatusOK,
-		UserId:      user.ID,
-		GithubLogin: user.GitHubLogin,
-		Role:        "user",
-		Domains:     domains,
+		Allowed:            true,
+		HttpStatus:         http.StatusOK,
+		UserId:             user.ID,
+		GithubLogin:        user.GitHubLogin,
+		TokenId:            tok.ID,
+		TokenExpiresAtUnix: expUnix,
+		Domains:            domains,
 	}, nil
 }
 
@@ -421,6 +682,15 @@ func (g *grpcService) CheckDomainVerified(_ context.Context, req *controlv1.Chec
 	return &controlv1.CheckDomainVerifiedResponse{Verified: verified}, nil
 }
 
+func (g *grpcService) ResolveRoute(_ context.Context, req *controlv1.ResolveRouteRequest) (*controlv1.ResolveRouteResponse, error) {
+	domain := tunnelfile.NormalizeDomain(req.GetDomain())
+	route, ok := g.ctrl.cluster.ResolveRoute(domain)
+	if !ok {
+		return &controlv1.ResolveRouteResponse{Found: false}, nil
+	}
+	return &controlv1.ResolveRouteResponse{Found: true, Route: route}, nil
+}
+
 func (g *grpcService) NodeChannel(stream controlv1.ControlService_NodeChannelServer) error {
 	firstEvent, err := stream.Recv()
 	if err != nil {
@@ -431,12 +701,25 @@ func (g *grpcService) NodeChannel(stream controlv1.ControlService_NodeChannelSer
 		return status.Error(codes.InvalidArgument, "first NodeChannel event must be NodeHello with node_id")
 	}
 
-	node := g.ctrl.cluster.registerNode(hello.GetNodeId(), hello.GetTunnelPublicUrl())
-	g.ctrl.logger.Printf("gRPC tunnel-server connected: node=%s tunnel_url=%s", node.id, node.tunnelPublicURL)
+	node, snapshot := g.ctrl.cluster.registerNode(
+		hello.GetNodeId(),
+		hello.GetTunnelPublicUrl(),
+		hello.GetGrpcAdvertiseAddr(),
+		hello.GetCnameDomain(),
+	)
+	g.ctrl.logger.Printf("gRPC tunnel-server connected: node=%s http_url=%s grpc_addr=%s cname_domain=%s",
+		node.id, node.tunnelPublicURL, node.grpcAdvertiseAddr, node.cnameDomain)
 	defer func() {
 		g.ctrl.cluster.unregisterNode(node)
 		g.ctrl.logger.Printf("gRPC tunnel-server disconnected: node=%s", node.id)
 	}()
+
+	// Push current cluster routing snapshot to the newly joined node.
+	sendCommandNonBlocking(node.cmdCh, &controlv1.ControllerCommand{
+		Command: &controlv1.ControllerCommand_RouteSnapshot{
+			RouteSnapshot: &controlv1.RouteSnapshotCommand{Routes: snapshot},
+		},
+	})
 
 	ctx := stream.Context()
 	sendErrCh := make(chan error, 1)
@@ -464,6 +747,14 @@ func (g *grpcService) NodeChannel(stream controlv1.ControlService_NodeChannelSer
 				return
 			}
 			switch e := ev.Event.(type) {
+			case *controlv1.NodeEvent_Heartbeat:
+				hb := e.Heartbeat
+				ts := time.Unix(hb.GetTimestampUnix(), 0).UTC()
+				if hb.GetTimestampUnix() == 0 {
+					ts = time.Now().UTC()
+				}
+				g.ctrl.cluster.recordHeartbeat(node.id, int(hb.GetActiveTunnels()), ts)
+
 			case *controlv1.NodeEvent_TunnelConnected:
 				tc := e.TunnelConnected
 				connectedAt := time.Unix(tc.GetConnectedAtUnix(), 0).UTC()
@@ -475,11 +766,14 @@ func (g *grpcService) NodeChannel(stream controlv1.ControlService_NodeChannelSer
 					NodeID:      node.id,
 					UserID:      tc.GetUserId(),
 					GitHubLogin: tc.GetGithubLogin(),
+					TokenID:     tc.GetTokenId(),
 					Domains:     append([]string(nil), tc.GetDomains()...),
 					ConnectedAt: connectedAt,
 				})
+
 			case *controlv1.NodeEvent_TunnelDisconnected:
 				g.ctrl.cluster.removeTunnel(e.TunnelDisconnected.GetTunnelId())
+
 			case *controlv1.NodeEvent_Hello:
 				// Ignore repeated hellos.
 			}

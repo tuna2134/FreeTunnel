@@ -104,7 +104,15 @@ func (c *Controller) tunnelServerURL() string {
 	if u := strings.TrimRight(strings.TrimSpace(c.cfg.TunnelServerURL), "/"); u != "" {
 		return u
 	}
-	return c.cluster.DefaultTunnelServerURL()
+	return c.cluster.PickLeastLoadedTunnelServerURL()
+}
+
+func (c *Controller) tunnelServerEndpoints() []api.TunnelServerEndpoint {
+	endpoints := c.cluster.ListTunnelServerEndpoints()
+	if explicit := strings.TrimRight(strings.TrimSpace(c.cfg.TunnelServerURL), "/"); explicit != "" && len(endpoints) == 0 {
+		return []api.TunnelServerEndpoint{{NodeID: "default", URL: explicit}}
+	}
+	return endpoints
 }
 
 func (c *Controller) registerRoutes() {
@@ -148,6 +156,10 @@ func (c *Controller) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "component": "controller"})
 }
 
+func (c *Controller) cnameDomain() string {
+	return c.cluster.PickCNAMEDomain()
+}
+
 func (c *Controller) handleInfo(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -155,7 +167,8 @@ func (c *Controller) handleInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"tunnel_server_url":         c.tunnelServerURL(),
-		"verify_base_domain":        c.cfg.VerifyBaseDomain,
+		"tunnel_servers":            c.tunnelServerEndpoints(),
+		"cname_domain":              c.cnameDomain(),
 		"default_token_ttl_seconds": int64(c.cfg.DefaultTokenTTL.Seconds()),
 	})
 }
@@ -411,13 +424,16 @@ func (c *Controller) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	_, _, rawToken, ok := c.authenticateUser(w, r)
+	_, tok, rawToken, ok := c.authenticateUser(w, r)
 	if !ok {
 		return
 	}
 	if err := c.store.RevokeToken(rawToken); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to revoke token")
 		return
+	}
+	if tok != nil && tok.ID != "" {
+		c.cluster.BroadcastDisconnectToken(tok.ID)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "logged_out"})
 }
@@ -503,6 +519,7 @@ func (c *Controller) handleUserTokenItem(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, "failed to revoke token")
 		return
 	}
+	c.cluster.BroadcastDisconnectToken(tokenID)
 	writeJSON(w, http.StatusOK, map[string]any{"revoked": tokenID})
 }
 
@@ -589,6 +606,8 @@ func (c *Controller) handleDomainsVerify(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, statusCode, map[string]any{
 		"all_verified":      allVerified,
 		"tunnel_server_url": c.tunnelServerURL(),
+		"tunnel_servers":    c.tunnelServerEndpoints(),
+		"cname_domain":      c.cnameDomain(),
 		"results":           results,
 	})
 }
@@ -985,6 +1004,8 @@ func (c *Controller) handleAdminNodes(w http.ResponseWriter, r *http.Request) {
 // =============================================================================
 
 func (c *Controller) verifyOrChallengeDomain(ctx context.Context, userID, domain string) (api.DomainVerificationStatus, error) {
+	cnameDomain := c.cnameDomain()
+
 	existing, err := c.store.GetDomain(domain)
 	if err == nil {
 		if existing.Verified {
@@ -993,8 +1014,9 @@ func (c *Controller) verifyOrChallengeDomain(ctx context.Context, userID, domain
 					Domain:          domain,
 					Verified:        true,
 					AlreadyVerified: true,
-					CNAMEHost:       existing.CNAMEHost,
-					CNAMETarget:     existing.CNAMETarget,
+					TXTHost:         existing.TXTHost,
+					TXTValue:        existing.TXTValue,
+					CNAMEDomain:     cnameDomain,
 					Message:         "domain already verified",
 				}, nil
 			}
@@ -1009,7 +1031,7 @@ func (c *Controller) verifyOrChallengeDomain(ctx context.Context, userID, domain
 		return api.DomainVerificationStatus{}, err
 	}
 
-	ch, err := c.store.GetOrCreateDomainChallenge(userID, domain, c.cfg.VerifyBaseDomain)
+	ch, err := c.store.GetOrCreateDomainChallenge(userID, domain)
 	if errors.Is(err, store.ErrDomainOwnedByOthers) {
 		return api.DomainVerificationStatus{
 			Domain:   domain,
@@ -1022,9 +1044,9 @@ func (c *Controller) verifyOrChallengeDomain(ctx context.Context, userID, domain
 		return api.DomainVerificationStatus{}, err
 	}
 
-	res := c.verifier.CheckCNAME(ctx, domain, ch.CNAMEHost, ch.CNAMETarget)
+	res := c.verifier.CheckTXT(ctx, domain, ch.TXTHost, ch.TXTValue)
 	if res.Verified {
-		if _, err := c.store.MarkDomainVerified(userID, domain, ch.CNAMEHost, ch.CNAMETarget); err != nil {
+		if _, err := c.store.MarkDomainVerified(userID, domain, ch.TXTHost, ch.TXTValue); err != nil {
 			if errors.Is(err, store.ErrDomainOwnedByOthers) {
 				return api.DomainVerificationStatus{
 					Domain:   domain,
@@ -1036,22 +1058,24 @@ func (c *Controller) verifyOrChallengeDomain(ctx context.Context, userID, domain
 			return api.DomainVerificationStatus{}, err
 		}
 		return api.DomainVerificationStatus{
-			Domain:        domain,
-			Verified:      true,
-			CNAMEHost:     ch.CNAMEHost,
-			CNAMETarget:   ch.CNAMETarget,
-			ObservedCNAME: res.Observed,
-			Message:       "domain ownership verified via CNAME record",
+			Domain:      domain,
+			Verified:    true,
+			TXTHost:     ch.TXTHost,
+			TXTValue:    ch.TXTValue,
+			ObservedTXT: res.Observed,
+			CNAMEDomain: cnameDomain,
+			Message:     "domain ownership verified via TXT record",
 		}, nil
 	}
 
 	return api.DomainVerificationStatus{
-		Domain:        domain,
-		Verified:      false,
-		CNAMEHost:     ch.CNAMEHost,
-		CNAMETarget:   ch.CNAMETarget,
-		ObservedCNAME: res.Observed,
-		Message:       res.Message,
+		Domain:      domain,
+		Verified:    false,
+		TXTHost:     ch.TXTHost,
+		TXTValue:    ch.TXTValue,
+		ObservedTXT: res.Observed,
+		CNAMEDomain: cnameDomain,
+		Message:     res.Message,
 	}, nil
 }
 

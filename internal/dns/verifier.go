@@ -7,9 +7,9 @@ import (
 	"time"
 )
 
-// Resolver abstracts DNS CNAME lookups so production uses net.Resolver and tests can mock DNS.
+// Resolver abstracts DNS TXT lookups so production uses net.Resolver and tests can mock DNS.
 type Resolver interface {
-	LookupCNAME(ctx context.Context, host string) (string, error)
+	LookupTXT(ctx context.Context, host string) ([]string, error)
 }
 
 // NetResolver wraps Go's standard net.Resolver.
@@ -22,25 +22,25 @@ func NewNetResolver() *NetResolver {
 	return &NetResolver{Resolver: net.DefaultResolver}
 }
 
-// LookupCNAME resolves the CNAME record for host.
-func (r *NetResolver) LookupCNAME(ctx context.Context, host string) (string, error) {
+// LookupTXT resolves the TXT records for host.
+func (r *NetResolver) LookupTXT(ctx context.Context, host string) ([]string, error) {
 	res := r.Resolver
 	if res == nil {
 		res = net.DefaultResolver
 	}
-	return res.LookupCNAME(ctx, host)
+	return res.LookupTXT(ctx, host)
 }
 
-// VerifyResult contains the outcome of a CNAME verification check.
+// VerifyResult contains the outcome of a TXT verification check.
 type VerifyResult struct {
-	Verified    bool   `json:"verified"`
-	CheckedHost string `json:"checked_host"`
-	Observed    string `json:"observed,omitempty"`
-	Expected    string `json:"expected"`
-	Message     string `json:"message,omitempty"`
+	Verified    bool     `json:"verified"`
+	CheckedHost string   `json:"checked_host"`
+	Observed    []string `json:"observed,omitempty"`
+	Expected    string   `json:"expected"`
+	Message     string   `json:"message,omitempty"`
 }
 
-// Verifier verifies domain ownership by checking DNS CNAME records.
+// Verifier verifies domain ownership by checking DNS TXT records.
 type Verifier struct {
 	Resolver Resolver
 	Timeout  time.Duration
@@ -62,9 +62,9 @@ func NormalizeHost(host string) string {
 	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 }
 
-// CheckCNAME verifies whether either cnameHost (e.g. "_freetunnel.app.example.com")
-// or domain itself ("app.example.com") resolves via CNAME to expectedTarget.
-func (v *Verifier) CheckCNAME(ctx context.Context, domain, cnameHost, expectedTarget string) VerifyResult {
+// CheckTXT verifies whether either txtHost (e.g. "_freetunnel.app.example.com")
+// or domain itself ("app.example.com") publishes a TXT record matching expectedValue.
+func (v *Verifier) CheckTXT(ctx context.Context, domain, txtHost, expectedValue string) VerifyResult {
 	timeout := v.Timeout
 	if timeout <= 0 {
 		timeout = 5 * time.Second
@@ -72,8 +72,8 @@ func (v *Verifier) CheckCNAME(ctx context.Context, domain, cnameHost, expectedTa
 	lookupCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	expected := NormalizeHost(expectedTarget)
-	primaryHost := NormalizeHost(cnameHost)
+	expected := strings.TrimSpace(expectedValue)
+	primaryHost := NormalizeHost(txtHost)
 	fallbackHost := NormalizeHost(domain)
 
 	candidates := []string{primaryHost}
@@ -81,35 +81,36 @@ func (v *Verifier) CheckCNAME(ctx context.Context, domain, cnameHost, expectedTa
 		candidates = append(candidates, fallbackHost)
 	}
 
-	var lastObserved string
+	var allObserved []string
 	var lastErr error
 
 	for _, host := range candidates {
-		observedRaw, err := v.Resolver.LookupCNAME(lookupCtx, host)
+		records, err := v.Resolver.LookupTXT(lookupCtx, host)
 		if err != nil {
 			lastErr = err
 			continue
 		}
-		observed := NormalizeHost(observedRaw)
-		// Go's LookupCNAME returns the queried host itself when no CNAME exists (only A/AAAA).
-		if observed == "" || observed == host {
-			continue
-		}
-		lastObserved = observed
-		if observed == expected {
-			return VerifyResult{
-				Verified:    true,
-				CheckedHost: host,
-				Observed:    observed,
-				Expected:    expected,
-				Message:     "CNAME record matched",
+		for _, raw := range records {
+			val := strings.TrimSpace(raw)
+			if val == "" {
+				continue
+			}
+			allObserved = append(allObserved, val)
+			if val == expected {
+				return VerifyResult{
+					Verified:    true,
+					CheckedHost: host,
+					Observed:    allObserved,
+					Expected:    expected,
+					Message:     "TXT record matched",
+				}
 			}
 		}
 	}
 
-	msg := "CNAME record not found"
-	if lastObserved != "" {
-		msg = "CNAME record did not match expected target"
+	msg := "TXT record not found"
+	if len(allObserved) > 0 {
+		msg = "TXT record did not match expected verification value"
 	} else if lastErr != nil {
 		msg = lastErr.Error()
 	}
@@ -117,7 +118,7 @@ func (v *Verifier) CheckCNAME(ctx context.Context, domain, cnameHost, expectedTa
 	return VerifyResult{
 		Verified:    false,
 		CheckedHost: primaryHost,
-		Observed:    lastObserved,
+		Observed:    allObserved,
 		Expected:    expected,
 		Message:     msg,
 	}

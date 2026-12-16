@@ -1,3 +1,5 @@
+# Local multi-server stack (1 Controller + 2 Tunnel Servers connected via gRPC)
+# For separate-VM production deployments, see docker-compose.controller.yml and docker-compose.server.yml.
 services:
   controller:
     build:
@@ -17,53 +19,94 @@ services:
       FREETUNNEL_ADMIN_SESSION_TTL: ${FREETUNNEL_ADMIN_SESSION_TTL:-24h}
       FREETUNNEL_INTERNAL_TOKEN: ${FREETUNNEL_INTERNAL_TOKEN:-dev-internal-token}
       FREETUNNEL_CONTROL_URL: ${FREETUNNEL_CONTROL_URL:-}
-      FREETUNNEL_TUNNEL_SERVER_URL: ${FREETUNNEL_TUNNEL_SERVER_URL:-http://127.0.0.1:4041}
       FREETUNNEL_VERIFY_DOMAIN: ${FREETUNNEL_VERIFY_DOMAIN:-freetunnel.local}
     command:
       - --db=/data/free-tunnel.db
-      - --http-addr=:4040
+      - --http-addr=:8000
       - --grpc-addr=:50051
     ports:
-      - "${CONTROL_PORT:-4040}:4040"
+      - "${CONTROL_HTTP_PORT:-8000}:8000"
+      - "${CONTROL_GRPC_PORT:-50051}:50051"
     volumes:
       - freetunnel-controller-data:/data
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4040/healthz"]
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8000/healthz"]
       interval: 10s
       timeout: 5s
       retries: 5
       start_period: 3s
 
-  tunnel-server:
+  tunnel-server-1:
     build:
       context: .
       dockerfile: Dockerfile
       target: tunnel-server
     image: freetunnel-server:latest
-    container_name: free-tunnel-server
+    container_name: free-tunnel-server-1
     restart: unless-stopped
     depends_on:
       controller:
         condition: service_healthy
     environment:
-      FREETUNNEL_NODE_ID: ${FREETUNNEL_NODE_ID:-edge-1}
+      FREETUNNEL_NODE_ID: tunnel-server-1
       FREETUNNEL_CONTROLLER_GRPC: controller:50051
+      FREETUNNEL_GRPC_ADVERTISE_ADDR: tunnel-server-1:50051
       FREETUNNEL_INTERNAL_TOKEN: ${FREETUNNEL_INTERNAL_TOKEN:-dev-internal-token}
-      FREETUNNEL_TUNNEL_PUBLIC_URL: ${FREETUNNEL_TUNNEL_SERVER_URL:-http://127.0.0.1:4041}
+      FREETUNNEL_TUNNEL_PUBLIC_URL: ${SERVER1_PUBLIC_URL:-http://127.0.0.1:8001}
+      FREETUNNEL_CNAME_DOMAIN: ${SERVER1_CNAME_DOMAIN:-edge1.freetunnel.local}
     command:
-      - --tunnel-addr=:4041
-      - --http-addr=:8080
-      - --https-addr=:8443
+      - --http-addr=:8000
+      - --grpc-addr=:50051
+      - --public-http-addr=:80
+      - --public-https-addr=:443
       - --autocert-dir=/data/certs
       - --self-signed
     ports:
-      - "${TUNNEL_PORT:-4041}:4041"
-      - "${HTTP_PORT:-8080}:8080"
-      - "${HTTPS_PORT:-8443}:8443"
+      - "${SERVER1_HTTP_PORT:-8001}:8000"
+      - "${SERVER1_PUBLIC_HTTP_PORT:-8080}:80"
+      - "${SERVER1_PUBLIC_HTTPS_PORT:-8443}:443"
     volumes:
-      - freetunnel-certs:/data/certs
+      - freetunnel-certs-1:/data/certs
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4041/healthz"]
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8000/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 3s
+
+  tunnel-server-2:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: tunnel-server
+    image: freetunnel-server:latest
+    container_name: free-tunnel-server-2
+    restart: unless-stopped
+    depends_on:
+      controller:
+        condition: service_healthy
+    environment:
+      FREETUNNEL_NODE_ID: tunnel-server-2
+      FREETUNNEL_CONTROLLER_GRPC: controller:50051
+      FREETUNNEL_GRPC_ADVERTISE_ADDR: tunnel-server-2:50051
+      FREETUNNEL_INTERNAL_TOKEN: ${FREETUNNEL_INTERNAL_TOKEN:-dev-internal-token}
+      FREETUNNEL_TUNNEL_PUBLIC_URL: ${SERVER2_PUBLIC_URL:-http://127.0.0.1:8002}
+      FREETUNNEL_CNAME_DOMAIN: ${SERVER2_CNAME_DOMAIN:-edge2.freetunnel.local}
+    command:
+      - --http-addr=:8000
+      - --grpc-addr=:50051
+      - --public-http-addr=:80
+      - --public-https-addr=:443
+      - --autocert-dir=/data/certs
+      - --self-signed
+    ports:
+      - "${SERVER2_HTTP_PORT:-8002}:8000"
+      - "${SERVER2_PUBLIC_HTTP_PORT:-8081}:80"
+      - "${SERVER2_PUBLIC_HTTPS_PORT:-8444}:443"
+    volumes:
+      - freetunnel-certs-2:/data/certs
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8000/healthz"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -71,4 +114,5 @@ services:
 
 volumes:
   freetunnel-controller-data:
-  freetunnel-certs:
+  freetunnel-certs-1:
+  freetunnel-certs-2:

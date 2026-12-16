@@ -9,7 +9,6 @@ import (
 	"log"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/hashicorp/yamux"
@@ -27,29 +26,34 @@ import (
 type Config struct {
 	// NodeID uniquely identifies this Tunnel Server node to the Controller.
 	NodeID string
-	// TunnelPublicURL is advertised to the Controller so clients know where to open yamux tunnels.
+	// TunnelPublicURL is advertised to the Controller so clients know where to open yamux tunnels (port 8000 / LB URL).
 	TunnelPublicURL string
+	// GRPCAdvertiseAddr is the internal host:port where peer Tunnel Servers can reach this node's EdgeService gRPC port.
+	GRPCAdvertiseAddr string
+	// CNAMEDomain is the public hostname users point their domain's CNAME record to (configured via FREETUNNEL_CNAME_DOMAIN).
+	CNAMEDomain string
 	// ControllerGRPCAddr is the gRPC address of the Controller (e.g. "controller:50051").
 	ControllerGRPCAddr string
 	// InternalToken is the optional shared secret sent via gRPC metadata x-internal-token.
 	InternalToken string
-	Logger        *log.Logger
+	// HeartbeatInterval controls how often this node sends NodeHeartbeat events to the Controller (default 10s).
+	HeartbeatInterval time.Duration
+	Logger            *log.Logger
 }
 
-// Server is the Data-Plane Tunnel Server.
-// It terminates client yamux connections and serves public HTTP/HTTPS traffic, delegating
-// authentication, domain verification, and cluster state management to the Controller over gRPC.
+// Server is a FreeTunnel Data-Plane Tunnel Server node.
+// It exposes HTTP on port 8000 (tunnel upgrades + health + HTTP proxy), optional public HTTP/HTTPS on 80/443,
+// and internal gRPC EdgeService on port 50051 for cross-node tunnel forwarding.
 type Server struct {
 	cfg      Config
 	conn     *grpc.ClientConn
 	ctrl     controlv1.ControlServiceClient
 	registry *Registry
+	routes   *RouteTable
+	peers    *PeerPool
 	logger   *log.Logger
-	mux      *http.ServeMux
 	proxy    *ProxyHandler
-
-	eventMu sync.Mutex
-	eventCh chan *controlv1.NodeEvent
+	eventCh  chan *controlv1.NodeEvent
 }
 
 // DialAndNew establishes a gRPC client connection to the Controller and constructs a Tunnel Server.
@@ -72,41 +76,70 @@ func New(cfg Config, conn *grpc.ClientConn) *Server {
 	if cfg.NodeID == "" {
 		cfg.NodeID = "edge-1"
 	}
+	if cfg.HeartbeatInterval <= 0 {
+		cfg.HeartbeatInterval = 10 * time.Second
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = log.Default()
 	}
+
 	reg := NewRegistry(cfg.NodeID)
+	rt := newRouteTable()
+	peers := newPeerPool(cfg.InternalToken)
+
 	s := &Server{
 		cfg:      cfg,
 		conn:     conn,
 		ctrl:     controlv1.NewControlServiceClient(conn),
 		registry: reg,
+		routes:   rt,
+		peers:    peers,
 		logger:   cfg.Logger,
-		mux:      http.NewServeMux(),
-		proxy: &ProxyHandler{
-			Registry: reg,
-			Logger:   cfg.Logger,
-		},
-		eventCh: make(chan *controlv1.NodeEvent, 128),
+		eventCh:  make(chan *controlv1.NodeEvent, 256),
 	}
-	s.registerRoutes()
+	s.proxy = &ProxyHandler{
+		NodeID:       cfg.NodeID,
+		Registry:     reg,
+		Peers:        peers,
+		ResolveRoute: s.resolveClusterRoute,
+		Logger:       cfg.Logger,
+	}
 	return s
 }
 
-// Close closes the gRPC connection to the Controller.
+// Close closes the gRPC connections to the Controller and any peer Tunnel Server nodes.
 func (s *Server) Close() error {
+	if s.peers != nil {
+		s.peers.Close()
+	}
 	if s.conn != nil {
 		return s.conn.Close()
 	}
 	return nil
 }
 
-// TunnelHandler returns the HTTP handler for client tunnel upgrade requests (/api/v1/tunnel/connect, /healthz).
-func (s *Server) TunnelHandler() http.Handler {
-	return s.mux
+// HTTPHandler returns the unified HTTP handler for port 8000 (handles tunnel upgrades on
+// /api/v1/tunnel/connect, /healthz when Host is not an active tunnel, and public HTTP reverse proxy).
+func (s *Server) HTTPHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/tunnel/connect" {
+			s.handleTunnelConnect(w, r)
+			return
+		}
+		if r.URL.Path == "/healthz" {
+			domain := extractHost(r.Host)
+			if _, local := s.registry.Lookup(domain); !local {
+				if _, remote := s.routes.Lookup(domain); !remote {
+					s.handleHealthz(w, r)
+					return
+				}
+			}
+		}
+		s.proxy.ServeHTTP(w, r)
+	})
 }
 
-// ProxyHandler returns the HTTP handler for public incoming HTTP/HTTPS traffic.
+// ProxyHandler returns the pure public HTTP/HTTPS reverse proxy handler (used for ports 80 and 443).
 func (s *Server) ProxyHandler() http.Handler {
 	return s.proxy
 }
@@ -129,8 +162,22 @@ func (s *Server) CheckDomainVerified(ctx context.Context, domain string) (bool, 
 	return resp.GetVerified(), nil
 }
 
+func (s *Server) resolveClusterRoute(ctx context.Context, domain string) (*controlv1.RouteEntry, bool) {
+	if route, ok := s.routes.Lookup(domain); ok {
+		return route, true
+	}
+	rpcCtx, cancel := context.WithTimeout(s.withInternalAuth(ctx), 3*time.Second)
+	defer cancel()
+	resp, err := s.ctrl.ResolveRoute(rpcCtx, &controlv1.ResolveRouteRequest{Domain: domain})
+	if err != nil || !resp.GetFound() || resp.GetRoute() == nil {
+		return nil, false
+	}
+	s.routes.Upsert(resp.GetRoute())
+	return resp.GetRoute(), true
+}
+
 // RunNodeChannel maintains the persistent bidirectional gRPC stream to the Controller,
-// automatically reconnecting on transient failures until ctx is cancelled.
+// sending heartbeats & tunnel events and applying cluster route & revocation commands.
 func (s *Server) RunNodeChannel(ctx context.Context) error {
 	backoff := 500 * time.Millisecond
 	for {
@@ -165,15 +212,17 @@ func (s *Server) runSingleNodeChannel(ctx context.Context) error {
 	if err := stream.Send(&controlv1.NodeEvent{
 		Event: &controlv1.NodeEvent_Hello{
 			Hello: &controlv1.NodeHello{
-				NodeId:          s.cfg.NodeID,
-				TunnelPublicUrl: s.cfg.TunnelPublicURL,
+				NodeId:            s.cfg.NodeID,
+				TunnelPublicUrl:   s.cfg.TunnelPublicURL,
+				GrpcAdvertiseAddr: s.cfg.GRPCAdvertiseAddr,
+				CnameDomain:       s.cfg.CNAMEDomain,
 			},
 		},
 	}); err != nil {
 		return err
 	}
 
-	// 2. Re-sync any tunnels that are already live on this node (in case Controller restarted).
+	// 2. Re-sync any tunnels that are already live on this node (e.g., after Controller restart).
 	for _, info := range s.registry.Snapshot() {
 		if err := stream.Send(&controlv1.NodeEvent{
 			Event: &controlv1.NodeEvent_TunnelConnected{
@@ -182,6 +231,7 @@ func (s *Server) runSingleNodeChannel(ctx context.Context) error {
 					NodeId:          s.cfg.NodeID,
 					UserId:          info.UserID,
 					GithubLogin:     info.GitHubLogin,
+					TokenId:         info.TokenID,
 					Domains:         info.Domains,
 					ConnectedAtUnix: info.ConnectedAt.Unix(),
 				},
@@ -191,15 +241,31 @@ func (s *Server) runSingleNodeChannel(ctx context.Context) error {
 		}
 	}
 
-	s.logger.Printf("connected to controller gRPC NodeChannel (%s) as node=%s", s.cfg.ControllerGRPCAddr, s.cfg.NodeID)
+	s.logger.Printf("connected to controller gRPC NodeChannel (%s) as node=%s (grpc_advertise=%s)",
+		s.cfg.ControllerGRPCAddr, s.cfg.NodeID, s.cfg.GRPCAdvertiseAddr)
 
 	sendErrCh := make(chan error, 1)
 	go func() {
+		hbTicker := time.NewTicker(s.cfg.HeartbeatInterval)
+		defer hbTicker.Stop()
 		for {
 			select {
 			case <-streamCtx.Done():
 				sendErrCh <- streamCtx.Err()
 				return
+			case <-hbTicker.C:
+				if err := stream.Send(&controlv1.NodeEvent{
+					Event: &controlv1.NodeEvent_Heartbeat{
+						Heartbeat: &controlv1.NodeHeartbeat{
+							NodeId:        s.cfg.NodeID,
+							ActiveTunnels: int32(s.registry.ActiveCount()),
+							TimestampUnix: time.Now().UTC().Unix(),
+						},
+					},
+				}); err != nil {
+					sendErrCh <- err
+					return
+				}
 			case ev := <-s.eventCh:
 				if err := stream.Send(ev); err != nil {
 					sendErrCh <- err
@@ -243,10 +309,22 @@ func (s *Server) handleControllerCommand(cmd *controlv1.ControllerCommand) {
 		uid := c.DisconnectUser.GetUserId()
 		n := s.registry.DisconnectUser(uid)
 		s.logger.Printf("disconnected %d tunnel(s) for user %s per controller command", n, uid)
+	case *controlv1.ControllerCommand_DisconnectToken:
+		tokID := c.DisconnectToken.GetTokenId()
+		n := s.registry.DisconnectToken(tokID)
+		if n > 0 {
+			s.logger.Printf("disconnected %d tunnel(s) for revoked token %s per controller command", n, tokID)
+		}
 	case *controlv1.ControllerCommand_RemoveDomain:
 		d := c.RemoveDomain.GetDomain()
 		s.registry.RemoveDomain(d)
 		s.logger.Printf("detached domain %s per controller command", d)
+	case *controlv1.ControllerCommand_RouteSnapshot:
+		s.routes.ReplaceAll(c.RouteSnapshot.GetRoutes())
+	case *controlv1.ControllerCommand_RouteUpsert:
+		s.routes.Upsert(c.RouteUpsert.GetRoute())
+	case *controlv1.ControllerCommand_RouteDelete:
+		s.routes.Delete(c.RouteDelete.GetDomain(), c.RouteDelete.GetTunnelId())
 	}
 }
 
@@ -265,16 +343,12 @@ func (s *Server) withInternalAuth(ctx context.Context) context.Context {
 	return metadata.AppendToOutgoingContext(ctx, controller.InternalTokenHeader, s.cfg.InternalToken)
 }
 
-func (s *Server) registerRoutes() {
-	s.mux.HandleFunc("/healthz", s.handleHealthz)
-	s.mux.HandleFunc("/api/v1/tunnel/connect", s.handleTunnelConnect)
-}
-
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":    "ok",
-		"component": "tunnel-server",
-		"node_id":   s.cfg.NodeID,
+		"status":         "ok",
+		"component":      "tunnel-server",
+		"node_id":        s.cfg.NodeID,
+		"active_tunnels": s.registry.ActiveCount(),
 	})
 }
 
@@ -302,11 +376,12 @@ func (s *Server) handleTunnelConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Ask the Controller over gRPC to authenticate the user and verify CNAME domain ownership.
+	// Ask the Controller over gRPC to authenticate the user token (with TTL) and verify CNAME ownership.
 	rpcCtx, cancel := context.WithTimeout(s.withInternalAuth(r.Context()), 15*time.Second)
 	authResp, err := s.ctrl.AuthorizeTunnel(rpcCtx, &controlv1.AuthorizeTunnelRequest{
 		BearerToken: rawToken,
 		Domains:     domains,
+		NodeId:      s.cfg.NodeID,
 	})
 	cancel()
 	if err != nil {
@@ -328,9 +403,10 @@ func (s *Server) handleTunnelConnect(w http.ResponseWriter, r *http.Request) {
 					Verified:        u.GetVerified(),
 					AlreadyVerified: u.GetAlreadyVerified(),
 					Conflict:        u.GetConflict(),
-					CNAMEHost:       u.GetCnameHost(),
-					CNAMETarget:     u.GetCnameTarget(),
-					ObservedCNAME:   u.GetObservedCname(),
+					TXTHost:         u.GetTxtHost(),
+					TXTValue:        u.GetTxtValue(),
+					ObservedTXT:     u.GetObservedTxt(),
+					CNAMEDomain:     u.GetCnameDomain(),
 					Message:         u.GetMessage(),
 				})
 			}
@@ -384,24 +460,56 @@ func (s *Server) handleTunnelConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	active := s.registry.Register(authResp.GetUserId(), authResp.GetGithubLogin(), authResp.GetDomains(), session)
-	s.logger.Printf("tunnel connected on node=%s: user=@%s role=%s domains=%v id=%s",
-		s.cfg.NodeID, authResp.GetGithubLogin(), authResp.GetRole(), authResp.GetDomains(), active.ID)
+	var tokenExpiresAt time.Time
+	if exp := authResp.GetTokenExpiresAtUnix(); exp > 0 {
+		tokenExpiresAt = time.Unix(exp, 0).UTC()
+	}
+
+	active := s.registry.Register(
+		authResp.GetUserId(),
+		authResp.GetGithubLogin(),
+		authResp.GetTokenId(),
+		tokenExpiresAt,
+		authResp.GetDomains(),
+		session,
+	)
+	s.logger.Printf("tunnel connected on node=%s: user=@%s token=%s domains=%v id=%s",
+		s.cfg.NodeID, authResp.GetGithubLogin(), authResp.GetTokenId(), authResp.GetDomains(), active.ID)
+
+	// Automatically disconnect the tunnel if its authenticating user token expires while connected.
+	var expiryTimer *time.Timer
+	if !tokenExpiresAt.IsZero() {
+		wait := time.Until(tokenExpiresAt)
+		if wait <= 0 {
+			_ = session.Close()
+		} else {
+			expiryTimer = time.AfterFunc(wait, func() {
+				s.logger.Printf("disconnecting tunnel %s on node=%s: authenticating token %s expired",
+					active.ID, s.cfg.NodeID, active.TokenID)
+				s.registry.DisconnectTunnel(active.ID)
+			})
+		}
+	}
 
 	s.emitEvent(&controlv1.NodeEvent{
 		Event: &controlv1.NodeEvent_TunnelConnected{
 			TunnelConnected: &controlv1.TunnelConnected{
-				TunnelId:        active.ID,
-				NodeId:          s.cfg.NodeID,
-				UserId:          active.UserID,
-				GithubLogin:     active.GitHubLogin,
-				Domains:         active.Domains,
-				ConnectedAtUnix: active.ConnectedAt.Unix(),
+				TunnelId:           active.ID,
+				NodeId:             s.cfg.NodeID,
+				UserId:             active.UserID,
+				GithubLogin:        active.GitHubLogin,
+				TokenId:            active.TokenID,
+				TokenExpiresAtUnix: authResp.GetTokenExpiresAtUnix(),
+				Domains:            active.Domains,
+				ConnectedAtUnix:    active.ConnectedAt.Unix(),
 			},
 		},
 	})
 
 	<-session.CloseChan()
+	if expiryTimer != nil {
+		expiryTimer.Stop()
+	}
 	s.registry.Unregister(active)
 	s.emitEvent(&controlv1.NodeEvent{
 		Event: &controlv1.NodeEvent_TunnelDisconnected{
