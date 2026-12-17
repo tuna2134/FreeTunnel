@@ -117,9 +117,9 @@ docker compose up -d
 一般ユーザーの全コマンド（`login` / `tokens` / `domains` / `tunnels` / `up`）は **標準ポート `443` (`https://...`) / `80` (`http://...`) のみ** で動作します。
 
 ```bash
-# GitHub ログイン（本番では標準 HTTPS 443 の Controller URL を指定）
-./free-tunnel login --server https://control.example.com
-# 開発時に自己署名証明書を使う場合は --insecure を付与
+# GitHub ログイン（--server 省略時はデフォルトで https://api.free-tunnel.tuna2134.dev に接続）
+./free-tunnel login
+# 独自 Controller を使う場合は --server で指定（開発時の自己署名証明書には --insecure を付与）
 ./free-tunnel login --server https://127.0.0.1:8448 --insecure
 
 # 複数トークン管理（有効期限指定: 24h, 7d, 30d, never）

@@ -46,7 +46,7 @@ func newRootCmd() *cobra.Command {
 		SilenceErrors: true,
 	}
 
-	rootCmd.PersistentFlags().StringVar(&serverURL, "server", "", "FreeTunnel Controller URL (defaults to saved config or http://127.0.0.1:8000)")
+	rootCmd.PersistentFlags().StringVar(&serverURL, "server", "", "FreeTunnel Controller URL (defaults to saved config or "+client.DefaultServerURL+")")
 	rootCmd.PersistentFlags().BoolVar(&insecureTLS, "insecure", false, "Skip TLS certificate verification when connecting over HTTPS (for self-signed certs)")
 
 	rootCmd.AddCommand(

@@ -8,7 +8,10 @@ import (
 	"path/filepath"
 )
 
-const DefaultServerURL = "http://127.0.0.1:8000"
+const (
+	DefaultServerURL      = "https://api.free-tunnel.tuna2134.dev"
+	DefaultAdminServerURL = "http://127.0.0.1:8000"
+)
 
 // Config stores local CLI authentication and Controller settings for regular GitHub users.
 type Config struct {
@@ -110,7 +113,7 @@ func LoadAdminConfig() (*AdminConfig, error) {
 		return nil, err
 	}
 
-	cfg := &AdminConfig{ServerURL: DefaultServerURL}
+	cfg := &AdminConfig{ServerURL: DefaultAdminServerURL}
 	data, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("read admin config %q: %w", path, err)
@@ -122,7 +125,7 @@ func LoadAdminConfig() (*AdminConfig, error) {
 	}
 
 	if cfg.ServerURL == "" {
-		cfg.ServerURL = DefaultServerURL
+		cfg.ServerURL = DefaultAdminServerURL
 	}
 	if envServer := os.Getenv("FREETUNNEL_SERVER"); envServer != "" {
 		cfg.ServerURL = envServer
